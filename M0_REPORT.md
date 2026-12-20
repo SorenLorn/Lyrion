@@ -3,7 +3,7 @@
 - Date: 2026-12-20 (Asia/Shanghai)
 - Local repository: `G:\Github-Warehouse\Lyrion`
 - Target remote: `https://github.com/SorenLorn/Lyrion`
-- Status: **Local M0 skeleton created, compiled, and committed. GitHub creation/push/CI are BLOCKED pending GitHub CLI login/repository creation.**
+- Status: **M0 local skeleton created, compiled, committed, pushed to GitHub; GitHub repository is Public with default branch `main`; GitHub Actions CI run `50626072597` passed (Rust 3m55s, Frontend 27s).**
 
 ---
 
@@ -58,13 +58,14 @@
 | Item | Value |
 | --- | --- |
 | Target URL | `https://github.com/SorenLorn/Lyrion` |
-| Visibility | Public (requested) — **not yet created** |
-| Default branch | `main` (local branch created with `git init -b main`) |
-| Remote | `origin` set to `https://github.com/SorenLorn/Lyrion.git` |
+| Visibility | **Public** (verified via GitHub API) |
+| Default branch | **`main`** (verified: `defaultBranchRef.name = main`) |
+| Remote | `origin` → `https://github.com/SorenLorn/Lyrion.git` |
 | First local commit SHA | `db3d53dbba67f6713731a411644c796813ce13df` (`chore: initialize Lyrion M0 engineering skeleton`) |
-| Remote check | `git ls-remote` returned `Repository not found`; `gh auth status` reports not logged in; no `GH_TOKEN`/`GITHUB_TOKEN` |
-| Push | **BLOCKED** — requires GitHub login with permission to create/push `SorenLorn/Lyrion` |
-| GitHub Actions CI | **NOT RUN / NOT VERIFIED** (repo not pushed) |
+| Report commit SHA | `7922e58` (`docs: add M0 engineering startup report`) |
+| Remote check | Created via `gh repo create SorenLorn/Lyrion --public ...` using the GitHub credential already stored in Git Credential Manager (user `SorenLorn`); repository was confirmed empty before creation/first push; first push created `main` and set upstream tracking |
+| Push | **PUSHED** (`main -> origin/main`, `git status -sb` shows `## main...origin/main`) |
+| GitHub Actions CI | Run `50626072597` triggered by push: **SUCCESS** — Rust checks 3m55s (fmt/clippy/cargo check/license gate), Frontend checks 27s (typecheck/build/license gate); only annotation is Node.js 20 deprecation warning for `actions/checkout@v4`/`actions/setup-node@v4` (no failure) |
 
 Initial committed files (M0 code commit, 44 files): `.github/workflows/ci.yml`, `.gitignore`, `Cargo.lock`, `Cargo.toml`, `LICENSE`, `README.md`, `crates/lyrion-{core,db,audio,lyrics,providers}/Cargo.toml` + `src/lib.rs`, `deny.toml`, `index.html`, `package-lock.json`, `package.json`, `rust-toolchain.toml`, `scripts/check-licenses.mjs`, `scripts/check-rust-licenses.mjs`, `src-tauri/Cargo.toml`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/icons/{32x32.png,128x128.png,icon.png,icon.ico}`, `src-tauri/src/{lib.rs,main.rs}`, `src-tauri/tauri.conf.json`, `src/app/App.tsx`, `src/components/.gitkeep`, `src/features/.gitkeep`, `src/lib/ipc.ts`, `src/main.tsx`, `src/pages/.gitkeep`, `src/stores/.gitkeep`, `src/styles/base.css`, `tsconfig.json`, `tsconfig.node.json`, `vite.config.ts`. (`M0_REPORT.md` is added in a follow-up docs commit.)
 
@@ -153,14 +154,14 @@ Lyrion/
 
 | Check | Local result | GitHub Actions |
 | --- | --- | --- |
-| Rust format (`cargo fmt --all -- --check`) | PASS | NOT RUN (repo not pushed) |
-| Rust Clippy (`cargo clippy --workspace --all-targets -- -D warnings`) | PASS | NOT RUN |
-| Rust compile (`cargo check --workspace`; also `cargo build --workspace`) | PASS | NOT RUN |
-| TypeScript (`npm run typecheck`) | PASS | NOT RUN |
-| Frontend build (`npm run build`) | PASS | NOT RUN |
-| npm license gate (`npm run license:check`) | PASS (87 packages) | NOT RUN |
-| Rust license gate (`node scripts/check-rust-licenses.mjs`) | PASS (353 packages) | NOT RUN |
-| GitHub Actions workflow | `.github/workflows/ci.yml` written (backend + frontend jobs, Windows runners, Rust 1.94.0, Node 26, license gates) | **NOT VERIFIED** |
+| Rust format (`cargo fmt --all -- --check`) | PASS | **PASS** (run 50626072597) |
+| Rust Clippy (`cargo clippy --workspace --all-targets -- -D warnings`) | PASS | **PASS** |
+| Rust compile (`cargo check --workspace`; also `cargo build --workspace`) | PASS | **PASS** (cargo check) |
+| TypeScript (`npm run typecheck`) | PASS | **PASS** |
+| Frontend build (`npm run build`) | PASS | **PASS** |
+| npm license gate (`npm run license:check`) | PASS (87 packages) | **PASS** |
+| Rust license gate (`node scripts/check-rust-licenses.mjs`) | PASS (353 packages) | **PASS** |
+| GitHub Actions workflow | `.github/workflows/ci.yml` (backend + frontend jobs, Windows runners, Rust 1.94.0, Node 26, license gates) | **Run 50626072597: SUCCESS** (Rust 3m55s, Frontend 27s) |
 
 ### License gate details (M0)
 
@@ -176,7 +177,7 @@ Lyrion/
 
 All items below are **NOT VERIFIED** in M0:
 
-1. **GitHub repository creation/push/CI** — BLOCKED: `gh` not logged in, no token, `SorenLorn/Lyrion` not found; GitHub Actions has never run. `M0_REPORT` cannot confirm repository URL visibility/default branch/remote CI.
+1. **GitHub Actions** — run `50626072597` passed on first push (Rust checks 3m55s, Frontend 27s); note `actions/checkout@v4`/`actions/setup-node@v4` emit a Node.js 20 deprecation annotation (runner forces Node 24; no failure). Future CI should bump action versions when available; GitHub repository URL/visibility/default branch/push are verified.
 2. **Symphonia Ogg Opus** — NOT SUPPORTED by `symphonia 0.6.1` features; requires an extra adapter crate + license audit or V0.1 scope change (O-31 / architecture decision).
 3. **Tauri runtime launch** — `lyrion.exe` built and linked, but the Tauri window/WebView2 runtime was not launched/visually verified; startup zero-network/zero-audio-device behavior not measured in this M0 run (design requires it; no audio/network code exists yet).
 4. **`lyrion-cover` custom protocol / CSP / capabilities runtime** — not implemented or runtime-verified (M3/POC O-23).

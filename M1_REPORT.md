@@ -310,5 +310,7 @@ npm run license:check
 ## 8. CI 状态与后续
 
 - `.github/workflows/ci.yml` 已更新：backend 增加 `cargo test --workspace`、`cargo-deny`（licenses/bans）、`cargo-audit`；frontend 增加 `npm run test`。
-- 本地已验证 `cargo-deny`、`cargo-audit`、Node 许可证脚本与全部测试；**GitHub Actions 远端运行结果以推送后的 run 为准**（本报告首次提交时待验证；推送后实际结果见最终交接说明/仓库 Actions）。
+- 本地已验证 `cargo-deny`、`cargo-audit`、Node 许可证脚本与全部测试。
+- **GitHub Actions 已运行验证**：run `50640406842`（commit `2f5cb09`，`main`）**SUCCESS** — Rust checks（Windows）16m39s（fmt、clippy、cargo test、cargo check、Rust license gate、cargo deny licenses/bans、cargo audit 全通过；主要耗时来自首次源码安装 `cargo-deny 0.21.0`/`cargo-audit 0.23.0`），Frontend checks 33s（typecheck、Vitest、Vite build、license gate 全通过）。仅保留 `actions/checkout@v4` 的 Node.js 20 弃用提示（无失败）。
+- 说明：`cargo-deny 0.22.3` 要求 rustc 1.95（高于项目固定 1.94），因此 CI 固定 `cargo-deny 0.21.0`（本地同时以 0.22.3 与 0.21.0 验证通过）；后续可评估用预编译安装 action 缩短 CI 时间，但本 M1 未新增第三方 action。
 - 下一步：等待负责人验收；**M1 完成后停止，不自动开始 M2**（O-31 仍阻塞 Opus 正式采用；M2 需单独批准启动）。

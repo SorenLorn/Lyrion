@@ -238,7 +238,7 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 - `npm run license:check` / `npm run test` / `npm run typecheck` / `npm run build`：**PASS**（159 packages / 4 tests / tsc exit 0 / build exit 0）
 - `cargo deny check licenses` / `bans`（本地 0.22.3 与 CI 0.21.0）：**PASS**（`bans ok, licenses ok`）
 - `cargo audit`：**exit 0**；4 个既有 allowed unmaintained 告警
-- Git commit / push / GitHub Actions：GIT_CI_PLACEHOLDER
+- Git commit / push / GitHub Actions：提交 **`b66d868`**（M2-B 实现与报告）+ **`25537de`**（CI 时序脆弱测试加固）已推送 `origin/main`。GitHub Actions run **`50658715766` = SUCCESS**：Rust checks 14m11s（Rustfmt、Clippy、Cargo test、Cargo check、Rust license gate、Cargo deny licenses、Cargo deny bans、Cargo audit 全部 success）；Frontend checks 31s（typecheck、Vitest、Vite build、license gate 全部 success）。首次 run `50656964125` 的 Rust job 在 `sustained_underrun_over_one_second_enters_buffering_state` 上因 2 vCPU CI runner 调度时序失败（其余 57 个音频测试与 Frontend 通过）；已将该测试改为 60 s 夹具 + 8×300,000 帧确定性泵送（保证无 EOF 干扰、underrun 必现并覆盖 >1 s 窗口），并在本机用 2 核进程亲和性模拟 CI 连跑两轮 58/58 通过后由上述第二次 run 全绿验证。
 
 ---
 

@@ -1,7 +1,11 @@
 // Dependency license gate for Lyrion (M0).
-// Allowed SPDX identifiers follow Folia-Research/architecture/DEPENDENCY_LICENSE_AUDIT.md.
+// Standard allowlist follows Folia-Research/architecture/DEPENDENCY_LICENSE_AUDIT.md.
 // MPL-2.0 is allowed only as a notice/source-availability obligation; this script
 // reports MPL packages separately and never hides disallowed licenses.
+//
+// M0-D2: Unicode-3.0 is a SEPARATE approved license exception for ICU crates
+// pulled transitively via url/idna. It is intentionally NOT merged into the
+// standard allowlist; every usage is reported for THIRD_PARTY_NOTICES.
 
 import { execFileSync } from "node:child_process";
 
@@ -14,9 +18,10 @@ const ALLOWED = new Set([
   "Zlib",
   "Unlicense",
   "MPL-2.0",
-  // Reviewed permissive transitive license (ICU via url/idna).
-  // Pending architecture/legal ratification (see M0_REPORT.md).
-  "Unicode-3.0",
+]);
+
+const APPROVED_EXCEPTIONS = new Map([
+  ["Unicode-3.0", "M0-D2 approved exception (ICU via url/idna); retain notices"],
 ]);
 
 const DENY_TOKENS = ["GPL", "AGPL", "LGPL", "SSPL", "BUSL", "Proprietary"];
@@ -58,13 +63,21 @@ function evaluateExpression(expr) {
     pos += 1;
     if (!token) return false;
     if (token.includes("/")) {
-      return token.split("/").every((part) => ALLOWED.has(part.trim()));
+      return token
+        .split("/")
+        .every((part) => ALLOWED.has(part.trim()) || APPROVED_EXCEPTIONS.has(part.trim()));
     }
-    return ALLOWED.has(token.trim());
+    return ALLOWED.has(token.trim()) || APPROVED_EXCEPTIONS.has(token.trim());
   }
 
   const result = parseOr();
   return result && pos === tokens.length;
+}
+
+function exceptionTokens(expr) {
+  const normalized = expr.replace(/\s*\/\s*/g, " OR ");
+  const tokens = normalized.match(/[A-Za-z0-9.+-]+/g) ?? [];
+  return [...new Set(tokens.filter((token) => APPROVED_EXCEPTIONS.has(token)))];
 }
 
 function checkLicense(name, license) {
@@ -77,9 +90,13 @@ function checkLicense(name, license) {
     return { ok: false, reason: `denied license token in "${normalized}"` };
   }
   if (!evaluateExpression(normalized)) {
-    return { ok: false, reason: `license "${normalized}" is not in allowlist` };
+    return { ok: false, reason: `license "${normalized}" is not in allowlist or approved exceptions` };
   }
-  return { ok: true, mpl: normalized.includes("MPL-2.0") };
+  return {
+    ok: true,
+    mpl: normalized.includes("MPL-2.0"),
+    exceptions: exceptionTokens(normalized),
+  };
 }
 
 const meta = JSON.parse(
@@ -96,13 +113,17 @@ const packages = meta.packages
 
 const failures = [];
 const mpl = [];
+const exceptionsUsed = [];
 
 for (const pkg of packages) {
   const result = checkLicense(pkg.name, pkg.license);
   if (!result.ok) {
     failures.push(`${pkg.name} ${pkg.version}: ${result.reason}`);
-  } else if (result.mpl) {
-    mpl.push(`${pkg.name} ${pkg.version} (${pkg.license})`);
+  } else {
+    if (result.mpl) mpl.push(`${pkg.name} ${pkg.version} (${pkg.license})`);
+    if (result.exceptions.length > 0) {
+      exceptionsUsed.push(`${pkg.name} ${pkg.version} (${pkg.license})`);
+    }
   }
 }
 
@@ -110,7 +131,10 @@ if (mpl.length > 0) {
   console.log("MPL-2.0 packages (retain notices + source availability; do not modify):");
   for (const item of mpl) console.log(`  - ${item}`);
 }
-console.log("Note: Unicode-3.0 is allowed only as a reviewed permissive transitive license; ratification pending.");
+if (exceptionsUsed.length > 0) {
+  console.log("Approved license exceptions used (M0-D2; keep full notices):");
+  for (const item of exceptionsUsed) console.log(`  - ${item}`);
+}
 
 if (failures.length > 0) {
   console.error("Rust license gate FAILED:");

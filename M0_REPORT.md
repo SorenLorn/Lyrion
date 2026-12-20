@@ -49,7 +49,7 @@
 | `npm run typecheck` (`tsc --noEmit`) | **PASS** |
 | `npm run build` (`tsc --noEmit && vite build`) | **PASS** (16 modules; `dist/assets/index-*.js` 219.43 kB, gzip 68.60 kB; CSS 0.61 kB, gzip 0.37 kB) |
 | `npm run license:check` | **PASS** (87 packages checked; MPL-2.0 packages reported below) |
-| `node scripts/check-rust-licenses.mjs` | **PASS** (353 registry packages for `x86_64-pc-windows-msvc`; MPL-2.0 packages reported below; Unicode-3.0 allowed as reviewed permissive transitive pending ratification) |
+| `node scripts/check-rust-licenses.mjs` | **PASS** (353 registry packages for `x86_64-pc-windows-msvc`; MPL-2.0 packages reported below; `Unicode-3.0` reported separately as approved exception M0-D2) |
 
 ---
 
@@ -122,7 +122,7 @@ Lyrion/
 3. **Tauri plugins**: initialized `tauri-plugin-dialog` (capability `dialog:allow-open`) and `tauri-plugin-single-instance`; architecture allows these. `tauri-plugin-fs v2.8.0` appears as a transitive dependency of `tauri-plugin-dialog` (verified with `cargo tree`); no `fs` permission is enabled in `capabilities/default.json`. `tauri-plugin-opener` not included.
 4. **Test dependencies**: architecture frontend lists `vitest`, `@testing-library/react`, `@testing-library/jest-dom`, `jsdom` as devDependencies; M0 omits them because no tests are written yet. Deferred to M1 when tests are introduced.
 5. **Rust dependencies**: all direct crates come from `DEPENDENCY_LICENSE_AUDIT.md` / architecture workspace plan; no extra direct crate added. All five skeleton crates and `src-tauri` declare their planned dependencies so feature/toolchain compatibility is verified at M0 (no business logic implemented).
-6. **Symphonia Opus gap (blocking architecture discrepancy)**: `symphonia 0.6.1` feature map has **no `opus` feature** (`all-codecs` covers aac/adpcm/alac/flac/mp1/mp2/mp3/pcm/vorbis; no opus). Current M0 `Cargo.toml` enables `mp3, flac, wav, aac, alac, vorbis, ogg, isomp4`. Therefore the V0.1 architecture format list **Ogg Opus is NOT supported by the audited direct dependency set**. Supporting Opus requires an additional crate (e.g. `symphonia-opus` 0.1.3 or an adapter) that is not in the license audit; this requires an architecture/license decision (add adapter + audit, or remove Opus from V0.1). **Marked NOT VERIFIED / OPEN.**
+6. **Symphonia Opus gap → candidate dependency (M0-D1)**: `symphonia 0.6.1` feature map has **no `opus` feature** (`all-codecs` covers aac/adpcm/alac/flac/mp1/mp2/mp3/pcm/vorbis; no opus). Current M0 `Cargo.toml` enables `mp3, flac, wav, aac, alac, vorbis, ogg, isomp4`. Per owner decision, V0.1 keeps Ogg Opus and `symphonia-opus 0.1.3` is registered as a **candidate dependency only** (MPL-2.0; pure Rust `#![forbid(unsafe_code)]`; adapts Symphonia 0.6.1; deps `log 0.4.35`, `symphonia-core 0.6.1`, `thiserror 1.0.69`). **Not added to Lyrion `Cargo.toml`; must not be marked officially adopted until M2 POC passes (O-31).** Source audit copied to `Folia-Research/architecture/audit/symphonia-opus-0.1.3/`; isolated Rust 1.94 compile compatibility check PASS (not production validation). Opus fixtures prepared at `Folia-Research/benchmarks/fixtures/opus-poc/`; isolated pre-POC on those fixtures (temp project, not Lyrion) observed expected decode/errors/120s decode and Seek landing 960 samples (20 ms) before non-zero targets (engine must handle preroll/trimming; see `audit/opus-poc-isolated-run.txt`) — still candidate only, see `M1_READINESS_REPORT.md`.
 7. **Tauri CSP**: `tauri.conf.json` copies the target CSP from `TAURI_API_CONTRACT.md`; exact Tauri 2 WebView2 behavior/`lyrion-cover` source remains POC-validated in M3 (O-23). M0 does not register the `lyrion-cover` protocol yet.
 8. **`src-tauri` identifier**: `com.sorenlorn.lyrion`; app data path will resolve under `%APPDATA%\com.sorenlorn.lyrion` by default until M1 explicitly configures the architecture's `%APPDATA%\Lyrion` path (OPEN/M1 task; not changed in M0).
 9. **Icons**: minimal generated placeholder icons (`L` glyph) for M0; final application icon design is not in M0 scope.
@@ -165,11 +165,12 @@ Lyrion/
 
 ### License gate details (M0)
 
-- **Allowed by policy**: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unlicense, MPL-2.0.
-- **Rust MPL-2.0 packages found (not modified; notices/source-availability obligations apply):** `cssparser 0.38.0`, `cssparser-macros 0.7.1`, `dtoa-short 0.3.5`, `option-ext 0.2.0`, `selectors 0.41.0`, `symphonia 0.6.1` (+ `symphonia-bundle-flac`, `symphonia-bundle-mp3`, `symphonia-codec-aac`, `symphonia-codec-alac`, `symphonia-codec-vorbis`, `symphonia-common`, `symphonia-core`, `symphonia-format-isomp4`, `symphonia-format-ogg`, `symphonia-format-riff`, `symphonia-metadata`).
+- **Approved by policy**: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unlicense, MPL-2.0.
+- **Separate approved exception (M0-D2)**: `Unicode-3.0` (ICU crates via `url`/`idna`, including `unicode-ident` `(MIT OR Apache-2.0) AND Unicode-3.0`). It is **not merged into the MIT/Apache allowlist**; `deny.toml` lists per-crate `exceptions` and both license scripts use a separate `APPROVED_EXCEPTIONS` map and report every usage. Full copyright/license notices must be retained in `THIRD_PARTY_NOTICES`; other unapproved licenses still block release.
+- **Rust MPL-2.0 packages found (not modified; notices/source-availability obligations apply):** `cssparser 0.38.0`, `cssparser-macros 0.7.1`, `dtoa-short 0.3.5`, `option-ext 0.2.0`, `selectors 0.41.0`, `symphonia 0.6.1` (+ `symphonia-bundle-flac`, `symphonia-bundle-mp3`, `symphonia-codec-aac`, `symphonia-codec-alac`, `symphonia-codec-vorbis`, `symphonia-common`, `symphonia-core`, `symphonia-format-isomp4`, `symphonia-format-ogg`, `symphonia-format-riff`, `symphonia-metadata`). Candidate `symphonia-opus 0.1.3` (not yet in `Cargo.lock`) is also MPL-2.0 and requires the same obligations if adopted.
 - **npm MPL-2.0 packages found:** `lightningcss` + platform-specific `lightningcss-*` packages (transitive via Vite 8).
-- **New transitive license finding (needs ratification)**: `Unicode-3.0` (ICU crates via `url`/`idna`) is not in the original `DEPENDENCY_LICENSE_AUDIT.md` allowlist. It is a permissive Unicode license; M0 scripts currently allow it as a **reviewed permissive transitive license pending architecture/legal ratification** and print a note. This must be explicitly ratified (or replaced) before release. Also `cargo-deny` config (`deny.toml`) includes `Unicode-3.0` for the same reason.
-- No GPL/AGPL/LGPL/SSPL/BUSL/unknown licenses were found in the scanned Windows dependency sets. **This is a M0 local scan result, not a completed release compliance conclusion**; `THIRD_PARTY_NOTICES` and full legal review remain release gates (O-20).
+- **Tool validation**: `cargo-deny 0.22.3` is installed on the dev machine; `cargo deny check licenses` and `cargo deny check bans` both report OK with the updated `deny.toml` (standard allowlist + separate `Unicode-3.0` exceptions). The repository CI currently runs the Node license scripts; adding `cargo-deny` to CI remains an M1/O-20 item.
+- **`THIRD_PARTY_NOTICES` plan**: generate before release with (1) standard dependency notices, (2) all MPL-2.0 packages + license text + source availability (unmodified crates.io/npm versions), (3) `Unicode-3.0` exception entries with full notices, (4) IETF RFC attribution if `symphonia-opus` source/README is distributed. Not yet generated. **This is a M0 scan result, not a completed release compliance conclusion.**
 
 ---
 
@@ -178,7 +179,7 @@ Lyrion/
 All items below are **NOT VERIFIED** in M0:
 
 1. **GitHub Actions** — run `50626072597` passed on first push (Rust checks 3m55s, Frontend 27s); note `actions/checkout@v4`/`actions/setup-node@v4` emit a Node.js 20 deprecation annotation (runner forces Node 24; no failure). Future CI should bump action versions when available; GitHub repository URL/visibility/default branch/push are verified.
-2. **Symphonia Ogg Opus** — NOT SUPPORTED by `symphonia 0.6.1` features; requires an extra adapter crate + license audit or V0.1 scope change (O-31 / architecture decision).
+2. **Symphonia Ogg Opus (candidate, NOT VERIFIED)** — `symphonia 0.6.1` has no Opus feature; owner decision keeps Ogg Opus and registers `symphonia-opus 0.1.3` as candidate (MPL-2.0, pure Rust). Source/dependency tree audited, isolated Rust 1.94 compile check passed, and an isolated temp-project pre-POC on the generated fixtures decoded stereo/mono/5.1/120s, returned errors on corrupt/empty files, and Seek worked with `actual_ts = required_ts - 960` (20 ms preroll to handle) / `OutOfRange` at 130 s; **not added to Lyrion `Cargo.toml` and NOT production-verified**; M2 POC must validate device/output real-time behavior, long playback/memory/CPU, seek/epoch concurrency, malformed payload robustness before official adoption (O-31).
 3. **Tauri runtime launch** — `lyrion.exe` built and linked, but the Tauri window/WebView2 runtime was not launched/visually verified; startup zero-network/zero-audio-device behavior not measured in this M0 run (design requires it; no audio/network code exists yet).
 4. **`lyrion-cover` custom protocol / CSP / capabilities runtime** — not implemented or runtime-verified (M3/POC O-23).
 5. **Audio POC** — CPAL/WASAPI device behavior, R1 dual-ring/Seek/Epoch, callback real-time constraints, clock, downmix: NOT VERIFIED (O-10).
@@ -186,8 +187,8 @@ All items below are **NOT VERIFIED** in M0:
 7. **Navidrome POC** — real instance, `stream?format=raw`, Range/206/Seek, TLS/redirect, keyring backend runtime: NOT VERIFIED (O-06/O-07).
 8. **Performance targets** — all `TARGET / NOT VERIFIED`; no Release build, no WebView2 process-tree measurement, no `benchmarks/lyrion/` data.
 9. **Windows packaging** — `tauri build` NSIS installer and clean-Win11 VC++/WebView2 verification: NOT VERIFIED (O-04/O-05).
-10. **Transitive license ratification** — `Unicode-3.0` and the full MPL-2.0 notices/source-availability artifacts (`THIRD_PARTY_NOTICES`) are not yet produced/approved; `cargo-deny` binary itself has not been run (only the repository's Node license scripts were run).
-11. **CI workflow validity on GitHub runners** — written but not executed; Node 26 availability on `actions/setup-node@v4` and GitHub runner MSVC/Rust behavior are NOT VERIFIED until first run.
+10. **License compliance artifacts** — `Unicode-3.0` is now approved as a separate exception (M0-D2) and `cargo-deny` licenses/bans checks pass locally; **still NOT VERIFIED / not complete**: `THIRD_PARTY_NOTICES` not generated, MPL-2.0 source-availability mechanism not finalized, `cargo-audit` not run, clean-Win11 runtime dependency check not done. Do not claim full license compliance.
+11. **GitHub Actions** — both CI runs passed; `actions/checkout@v4`/`actions/setup-node@v4` emit Node 20 deprecation annotations (runner forces Node 24; no failure). Future CI may bump action versions; adding `cargo-deny`/`cargo-audit` steps remains M1/O-20.
 12. **App data directory** — architecture targets `%APPDATA%\Lyrion`; default Tauri identifier `com.sorenlorn.lyrion` path is not overridden yet (M1 task).
 13. **Rustup self-update** — failed after toolchain install (`unable to run updater`); rustup remains 1.29.3. Toolchain itself verified working; not retried.
 
@@ -195,10 +196,17 @@ All items below are **NOT VERIFIED** in M0:
 
 ## F. Next Stage Recommendations (M1 preparation only — not started automatically)
 
-1. **Resolve GitHub authentication** (`gh auth login` or `GH_TOKEN`) and create/push `SorenLorn/Lyrion`; verify GitHub Actions passes; record remote URL/visibility/CI result in this report.
-2. **Decide Symphonia Opus gap**: either approve `symphonia-opus` (or adapter) + license audit, or explicitly remove Opus from V0.1 scope. Do not silently claim Opus support.
-3. **Ratify `Unicode-3.0`** in `DEPENDENCY_LICENSE_AUDIT.md` (transitive ICU license) and add `THIRD_PARTY_NOTICES` generation plan.
-4. **M1 implementation prep**: define `lyrion-core` domain types/IPC DTO skeletons; DB migration 0001/14-table schema + `Db::open_*` unified PRAGMA; Local scan skeleton with Root-level scan state; configure app data directory/identifier alignment (`%APPDATA%\Lyrion` vs Tauri identifier).
+1. **GitHub/CI** — repository and CI are verified (runs `50626072597` and `50626533433` both success); optional M1: bump action versions to remove Node 20 deprecation annotation and add `cargo-deny`/`cargo-audit` CI steps.
+2. **Opus candidate (O-31)** — do not add `symphonia-opus 0.1.3` to `Cargo.toml` until M2 POC passes; prepare POC per `M1_READINESS_REPORT.md` §Opus POC plan and `Folia-Research/benchmarks/fixtures/opus-poc/`. If POC fails, remove Opus or return to owner decision.
+3. **`Unicode-3.0` exception (M0-D2)** — approved and configured separately in `deny.toml`/license scripts; M1/release must generate `THIRD_PARTY_NOTICES` with full copyright/license text and keep MPL source-availability plan.
+4. **M1 implementation prep** — see `M1_READINESS_REPORT.md`: core domain/IPC DTO skeleton; DB migration 0001/14-table schema + unified `Db::open_*` PRAGMA; Local scan skeleton with Root-level scan state; app data directory/identifier alignment (`%APPDATA%\Lyrion` vs Tauri identifier).
 5. **Add frontend test deps** (`vitest`, Testing Library, jsdom) when M1 tests are introduced.
 6. **Add `.gitattributes`** (line-ending normalization) if desired to remove CRLF warnings; not required for M0.
-7. **Runtime smoke check**: launch `target\debug\lyrion.exe` manually (or in M1) to confirm window/WebView2 rendering; M0 did not start the GUI.
+7. **Runtime smoke check** — launch `target\debug\lyrion.exe` manually (or in M1) to confirm window/WebView2 rendering; M0 did not start the GUI.
+
+## G. M0 Post-Decision Update (2026-12-20)
+
+- **M0-D1 (Opus)**: V0.1 Ogg Opus retained; `symphonia-opus 0.1.3` registered as candidate only (MPL-2.0, pure Rust, Symphonia 0.6.1; source/dep-tree audited, isolated compile PASS); not added to `Cargo.toml`; M2 POC gate O-31. Isolated temp-project pre-POC on fixtures passed decode/error/120s/Seek checks with caveats: non-zero Seek lands 20 ms before target (engine must preroll-discard), trailing padding (2020 ms decoded vs ~2006.5 ms container) must be trimmed; record in `Folia-Research/architecture/audit/opus-poc-isolated-run.txt`. Not production/M2 verification.
+- **M0-D2 (Unicode-3.0)**: approved as a separate license exception; not merged with MIT/Apache allowlist; configured in `deny.toml` exceptions and license scripts; full notices required; other unapproved licenses remain blocked.
+- **Fixtures**: `Folia-Research/benchmarks/fixtures/opus-poc/` contains stereo/mono/long 120s/5.1 surround/corrupt-header/corrupt-truncated/empty `.opus` files generated with ffmpeg libopus; manifest in that directory. These are test fixtures, not production validation.
+- **Docs synchronized in Folia-Research/architecture**: `OPEN_DECISIONS.md` (O-01/02/03/19 closed; O-20 updated; O-31 added), `ARCHITECTURE_DECISIONS.md` (M0-D1/D2/D3), `DEPENDENCY_LICENSE_AUDIT.md` (candidate, precheck and exception sections), `V0.1_SCOPE.md` (Opus candidate note), `THIRD_PARTY_NOTICES_PLAN.md`, `M0_DECISIONS_CHANGELOG.md`, `M1_READINESS_REPORT.md` (Lyrion repo root), `audit/opus-poc-isolated-run.txt`. `PERFORMANCE_TARGETS.md` unchanged (no measurement/target change).

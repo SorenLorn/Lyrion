@@ -1,5 +1,10 @@
 # cargo-deny configuration (M0 baseline).
 # Policy source: Folia-Research/architecture/DEPENDENCY_LICENSE_AUDIT.md
+#
+# M0-D2: Unicode-3.0 is a SEPARATE approved license exception (ICU crates
+# pulled transitively via url/idna). It is intentionally NOT listed in the
+# standard [licenses].allow array; it is registered only via exceptions below.
+# Other unapproved licenses remain blocked.
 
 [graph]
 targets = [
@@ -11,6 +16,8 @@ yanked = "warn"
 
 [licenses]
 confidence-threshold = 0.8
+# Keep the policy allowlist stable even if a license is not currently encountered.
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
@@ -20,8 +27,27 @@ allow = [
   "Zlib",
   "Unlicense",
   "MPL-2.0",
-  # Reviewed permissive transitive license (ICU via url/idna); ratification pending.
-  "Unicode-3.0",
+]
+exceptions = [
+  { allow = ["Unicode-3.0"], crate = "icu_collections" },
+  { allow = ["Unicode-3.0"], crate = "icu_locale_core" },
+  { allow = ["Unicode-3.0"], crate = "icu_normalizer" },
+  { allow = ["Unicode-3.0"], crate = "icu_normalizer_data" },
+  { allow = ["Unicode-3.0"], crate = "icu_properties" },
+  { allow = ["Unicode-3.0"], crate = "icu_properties_data" },
+  { allow = ["Unicode-3.0"], crate = "icu_provider" },
+  { allow = ["Unicode-3.0"], crate = "litemap" },
+  { allow = ["Unicode-3.0"], crate = "potential_utf" },
+  { allow = ["Unicode-3.0"], crate = "tinystr" },
+  { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+  { allow = ["Unicode-3.0"], crate = "writeable" },
+  { allow = ["Unicode-3.0"], crate = "yoke" },
+  { allow = ["Unicode-3.0"], crate = "yoke-derive" },
+  { allow = ["Unicode-3.0"], crate = "zerofrom" },
+  { allow = ["Unicode-3.0"], crate = "zerofrom-derive" },
+  { allow = ["Unicode-3.0"], crate = "zerotrie" },
+  { allow = ["Unicode-3.0"], crate = "zerovec" },
+  { allow = ["Unicode-3.0"], crate = "zerovec-derive" },
 ]
 
 [bans]

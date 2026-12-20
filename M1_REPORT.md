@@ -291,7 +291,7 @@ npm run license:check
 | `cargo test --workspace` | **PASS：42 tests**（host lib 1 + `scan_to_db` 2 + core 9 + db 17 + providers 13；其余 0） |
 | `cargo check --workspace` / `cargo build -p lyrion` | PASS |
 | `node scripts/check-rust-licenses.mjs` | PASS（353 registry packages；MPL-2.0 单列；19 个 `Unicode-3.0` 单独例外） |
-| `cargo deny check licenses` | PASS（`licenses ok`；cargo-deny 0.22.3） |
+| `cargo deny check licenses` | PASS（`licenses ok`；本地 0.22.3 与 CI 0.21.0 均验证；CI 用 0.21.0 因 0.22.3 要求 rustc 1.95 高于项目固定 1.94） |
 | `cargo deny check bans` | PASS（`bans ok`；有重复版本等 warning，无 deny） |
 | `cargo audit` | PASS exit 0（扫描 565 crate deps；4 条允许的 unmaintained 警告：`paste 1.0.15`（经 lofty）、`zbus_names 4.3.5`、`zvariant 5.15.1`、`zvariant_derive 5.15.1`；**无漏洞通告**） |
 | `npm run typecheck` | PASS |

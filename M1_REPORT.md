@@ -314,3 +314,37 @@ npm run license:check
 - **GitHub Actions 已运行验证**：run `50640406842`（commit `2f5cb09`，`main`）**SUCCESS** — Rust checks（Windows）16m39s（fmt、clippy、cargo test、cargo check、Rust license gate、cargo deny licenses/bans、cargo audit 全通过；主要耗时来自首次源码安装 `cargo-deny 0.21.0`/`cargo-audit 0.23.0`），Frontend checks 33s（typecheck、Vitest、Vite build、license gate 全通过）。仅保留 `actions/checkout@v4` 的 Node.js 20 弃用提示（无失败）。
 - 说明：`cargo-deny 0.22.3` 要求 rustc 1.95（高于项目固定 1.94），因此 CI 固定 `cargo-deny 0.21.0`（本地同时以 0.22.3 与 0.21.0 验证通过）；后续可评估用预编译安装 action 缩短 CI 时间，但本 M1 未新增第三方 action。
 - 下一步：等待负责人验收；**M1 完成后停止，不自动开始 M2**（O-31 仍阻塞 Opus 正式采用；M2 需单独批准启动）。
+
+---
+
+## 9. M1 收尾（2026-12-20 晚，负责人决策落实）
+
+### 9.1 O-32 — BlueOak-1.0.0（批准为 dev-only 独立例外）
+
+- 修改 `scripts/check-licenses.mjs`：`APPROVED_EXCEPTIONS` 支持作用域；`BlueOak-1.0.0` 标记 `devOnly: true` 且仅允许包名 `lru-cache`；从 `package-lock.json` 读取 `dev` 标志，生产依赖（非 `dev=true`）或其他包使用 BlueOak 一律失败；输出单独列出 `lru-cache (BlueOak-1.0.0) — BlueOak-1.0.0 [dev-only] ...`。未加入 `ALLOWED`，不进入运行时依赖。
+- 当前结果：`npm run license:check` → PASS，159 packages（5 runtime/other、154 dev-only），仅 `lru-cache` 使用该例外。
+- 作用域守卫验证（临时锁文件模拟）：`lru-cache dev=false` → exit 1（拒绝生产使用）；`other dev=true` → exit 1（拒绝未列名包）；`lru-cache dev=true` → exit 0（允许并单列）。
+- 架构文档：`OPEN_DECISIONS.md` O-32 标记 RESOLVED/CLOSED；`DEPENDENCY_LICENSE_AUDIT.md` 增补 O-32 例外与作用域说明。CI 现有 `npm run license:check` 步骤自动执行该检查。
+
+### 9.2 NFC — `unicode-normalization 0.1.26`（审计后引入）
+
+- 审计：许可证 `(MIT OR Apache-2.0) AND Unicode-3.0`（Unicode-3.0 走既有单独例外）；MSRV 1.36（兼容固定 1.94.0）；features `default=[std]`/`std=[]`，项目显式 `default-features=false, features=["std"]`；运行时传递依赖仅 `tinyvec ^1` → 解析 `tinyvec 1.13.3`（`Zlib OR Apache-2.0 OR MIT`，`alloc` feature；1.13.3 不再引入 `tinyvec_macros`）。未通过则停止；本次审计通过。
+- 修改：`Cargo.toml`（workspace 依赖 `unicode-normalization = { version="0.1.26", default-features=false, features=["std"] }`）、`crates/lyrion-core/Cargo.toml`、`deny.toml`（新增 `{ allow=["Unicode-3.0"], crate="unicode-normalization" }`）、`crates/lyrion-core/src/paths.rs`。
+- 实现：新增 `normalize_nfc`；`normalize_lower`/`sort_title`/`search_text`/`path_key` 先 NFC 再执行原有规则；**保持原路径大小写/分隔符策略与文件身份策略**（track id 为 UUID，内容身份为 fingerprint v1，NFC 仅用于文本相等）。
+- 测试（`cargo test -p lyrion-core`：**12 passed**）：组合/预组合（e + U+0301 ↔ é）、大小写不混同于 NFC、中文、英文、艺术家（Beyoncé NFD/NFC）、专辑名（Café del Mar NFD/NFC）、混合路径/文件名（路径键一致但不同目录仍不同；é 与 e 不同）、sort/search 规范化。
+- 验证：`node scripts/check-rust-licenses.mjs` → PASS 354 registry packages（`unicode-normalization` 单列为 Unicode-3.0 例外）；`cargo deny check licenses` 本地 0.22.3 与 0.21.0 均 `licenses ok`。
+- 架构文档：`DEPENDENCY_LICENSE_AUDIT.md` 新增 §2.6 审计表、更新 §1/§5/§9；`M1_CHANGELOG.md` 收尾记录；`M2A_CHANGELOG.md`。
+
+### 9.3 M1 收尾验证汇总
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --workspace` | 53 tests PASS（core 12 + db 17 + providers 13 + audio 8 + host 3） |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo fmt --all -- --check` | PASS |
+| `node scripts/check-rust-licenses.mjs` | PASS（354 packages；Unicode-3.0 单独例外含 `unicode-normalization`） |
+| `cargo deny check licenses` / `bans` | PASS（本地 0.22.3；0.21.0 亦验证 licenses ok） |
+| `npm run license:check` | PASS（159 packages；BlueOak 仅 dev-only lru-cache） |
+| `npm run test` / `typecheck` / `build` | 4 tests PASS / PASS / PASS |
+
+> M2-A 结果与报告见 [M2A_POC_REPORT.md](M2A_POC_REPORT.md)；本阶段未开始 M2-B。

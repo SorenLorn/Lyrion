@@ -40,6 +40,7 @@ exceptions = [
   { allow = ["Unicode-3.0"], crate = "potential_utf" },
   { allow = ["Unicode-3.0"], crate = "tinystr" },
   { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+  { allow = ["Unicode-3.0"], crate = "unicode-normalization" },
   { allow = ["Unicode-3.0"], crate = "writeable" },
   { allow = ["Unicode-3.0"], crate = "yoke" },
   { allow = ["Unicode-3.0"], crate = "yoke-derive" },

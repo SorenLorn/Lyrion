@@ -27,6 +27,7 @@ tracing-appender = "0.2.6"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }
 sha2 = "0.11.3"
 walkdir = "3.1.1"
 lofty = "0.26.0"

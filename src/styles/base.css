@@ -1,0 +1,49 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --bg-canvas: #0f1115;
+  --text-primary: #eef1f6;
+  --text-secondary: #aab2c0;
+  --accent: #7cc4fa;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.m0-shell {
+  display: grid;
+  place-content: center;
+  min-height: 100vh;
+  padding: 24px;
+  gap: 8px;
+  text-align: center;
+}
+
+.m0-shell h1 {
+  margin: 0;
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.m0-shell p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.m0-note {
+  font-size: 0.875rem;
+  opacity: 0.85;
+}

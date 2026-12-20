@@ -1,0 +1,29 @@
+# cargo-deny configuration (M0 baseline).
+# Policy source: Folia-Research/architecture/DEPENDENCY_LICENSE_AUDIT.md
+
+[graph]
+targets = [
+  { triple = "x86_64-pc-windows-msvc" },
+]
+
+[advisories]
+yanked = "warn"
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unlicense",
+  "MPL-2.0",
+  # Reviewed permissive transitive license (ICU via url/idna); ratification pending.
+  "Unicode-3.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"

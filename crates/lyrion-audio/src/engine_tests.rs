@@ -342,7 +342,8 @@ fn load_play_pause_resume_volume_mute_stop_lifecycle() {
     // until the 200 ms prebuffer threshold is reached.
     handle.play().unwrap();
     assert_eq!(handle.snapshot().status, PlaybackStatus::Playing);
-    assert!(wait_pumping(&factory, 2000, 512, || {
+    // If the ring was still refilling, the engine reports buffering=true.
+    assert!(wait_pumping(&factory, 5000, 512, || {
         let s = handle.snapshot();
         s.status == PlaybackStatus::Playing && !s.buffering
     }));
@@ -710,7 +711,7 @@ fn underrun_is_counted_and_playback_recovers() {
 
     // Wait for the decoder to refill, then continue playing without error.
     thread::sleep(Duration::from_millis(120));
-    assert!(wait_pumping(&factory, 2000, 512, || {
+    assert!(wait_pumping(&factory, 5000, 512, || {
         let s = handle.snapshot();
         s.status == PlaybackStatus::Playing && !s.buffering
     }));
@@ -722,20 +723,25 @@ fn underrun_is_counted_and_playback_recovers() {
 
 #[test]
 fn sustained_underrun_over_one_second_enters_buffering_state() {
-    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 12.0);
+    // 60 s track: more than the worst-case total of 8 x 300,000 = 2.4M frames
+    // consumed by the pumps below, so the stream cannot reach EOF (EOF drain
+    // silence is deliberately not counted as underrun).
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 60.0);
     let factory = FakeFactory::new();
     let engine = start_engine(&factory, test_options());
     let handle = engine.handle();
     load_file(&handle, &wav.path(), true).unwrap();
-    assert!(wait_pumping(&factory, 3000, 512, || {
+    assert!(wait_pumping(&factory, 5000, 512, || {
         handle.snapshot().status == PlaybackStatus::Playing
     }));
     thread::sleep(Duration::from_millis(80)); // let decoder fill the ring
     let mut saw_buffering = false;
-    // Drain the entire ring every 300 ms for >1 s. Each drain refills from the
-    // 12 s track between pumps, so underrun keeps recurring over a >1 s span.
-    for _ in 0..5 {
-        let _ = factory.pump_latest(44_100 * 2);
+    // Each pump asks for far more frames than the 1.5 s ring can hold (even a
+    // full ring plus concurrent decoder refill cannot satisfy it), so underrun
+    // is guaranteed to recur every 200 ms over a >1 s span. This window keeps
+    // the test deterministic on slow/oversubscribed CI runners.
+    for _ in 0..8 {
+        let _ = factory.pump_latest(300_000);
         for event in engine.events().try_iter() {
             if let AudioEvent::StateChanged(s) = event {
                 if s.status == PlaybackStatus::Playing && s.buffering {
@@ -743,8 +749,9 @@ fn sustained_underrun_over_one_second_enters_buffering_state() {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(300));
+        thread::sleep(Duration::from_millis(200));
     }
+    thread::sleep(Duration::from_millis(80));
     // Drain events emitted during the final sleep as well.
     for event in engine.events().try_iter() {
         if let AudioEvent::StateChanged(s) = event {
@@ -755,9 +762,10 @@ fn sustained_underrun_over_one_second_enters_buffering_state() {
     }
     assert!(
         saw_buffering,
-        "sustained >1s underrun should enter buffering=true"
+        "sustained >1s underrun should enter buffering=true (diag={:?})",
+        handle.diagnostics()
     );
-    assert!(wait_pumping(&factory, 2000, 512, || {
+    assert!(wait_pumping(&factory, 5000, 512, || {
         let s = handle.snapshot();
         s.status == PlaybackStatus::Playing && !s.buffering
     }));

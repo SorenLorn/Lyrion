@@ -197,7 +197,7 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 | playing 稳定（2.22–12.96 s） | 12.50 MB | 3.33 MB | 7 | 182 | 2.94 s 时 0.0625 s → 12.96 s 时 0.1563 s（≈0.9–1.2% 单核，700 ms 粗采样） |
 
 - 增量（playing − idle）：WS **+5.28 MB**、Private **+1.33 MB**、线程 **+2**、Handles +81。
-- 重采样路径（44.1 kHz 源 → 48 kHz，10 分钟测试进程中途采样）：WS ≈13.56 MB / Private ≈3.75 MB / 7 线程；累计 CPU 约 2.84 s / 131 s ≈ 2.17% 单核（含启动，粗采样；WAV 解码 + FFT 重采样 + 回调）。
+- 重采样路径（44.1 kHz 源 → 48 kHz，10 分钟测试进程中途采样）：255 s 时 WS ≈13.5 MB / Private ≈3.75 MB / 7 线程 / 累计 CPU 5.67 s；328 s 时 WS ≈13.7 MB / Private ≈3.78 MB / 累计 CPU 7.55 s，平均约 **2.2–2.3% 单核**（含启动，粗采样；WAV 解码 + FFT 重采样 + 回调；期间本机并行跑过其他构建/测试，仍 0 underrun）。
 - 以上仅为 M2-B Release CLI 进程观测，**不是 V0.1 验收**：不含 WebView2/前端/封面；`PERFORMANCE_TARGETS.md` 的引擎增量 <30 MB（TARGET）、播放场景整进程树 PWS ≤+60 MB（TARGET）、20–80 ms 目标延迟（TARGET，本机实测估计延迟 ~31.9 ms 仅 POC）、10 分钟漂移 <50 ms（TARGET）等仍全部 `TARGET / NOT VERIFIED`。
 
 ---

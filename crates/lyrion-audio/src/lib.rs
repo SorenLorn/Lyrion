@@ -1,11 +1,32 @@
-//! Lyrion audio output POC (M2-A).
+//! Lyrion audio crate.
 //!
-//! M2-A implements CPAL / Windows WASAPI shared-mode output verification only:
-//! device/config enumeration, deterministic test tone output, stream
-//! lifecycle, counters and error handling. Decoding (Symphonia), Opus, seek,
-//! queue, ring buffer protocol and the formal player engine are later stages.
+//! - `output`: M2-A CPAL / WASAPI shared-mode output POC (kept as validation
+//!   tooling; not the formal engine).
+//! - `error`, `ring`, `pcm`, `clock`, `resampler`, `decoder`, `stream`: M2-B
+//!   `AudioEngine` building blocks.
 
+pub mod clock;
+pub mod decoder;
+pub mod engine;
+pub mod error;
 pub mod output;
+pub mod pcm;
+pub mod resampler;
+pub mod ring;
+
+pub(crate) mod stream;
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[doc(hidden)]
+pub mod testing;
+
+pub use engine::{
+    AudioCommand, AudioDiagnostics, AudioEngine, AudioEngineHandle, AudioEvent, AudioSource,
+    EngineOptions,
+};
+pub use error::AudioError;
 
 pub use output::{
     list_output_devices, open_tone_stream, resolve_config, wait_with_error_watch, ConfigRequest,

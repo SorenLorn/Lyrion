@@ -32,7 +32,7 @@ sha2 = "0.11.3"
 walkdir = "3.1.1"
 lofty = "0.26.0"
 cpal = "0.18.2"
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "aac", "alac", "vorbis", "ogg", "isomp4"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm", "aac", "alac", "vorbis", "ogg", "isomp4"] }
 rubato = "5.1.1"
 ringbuf = "0.6.0"
 crossbeam-channel = "0.5.17"

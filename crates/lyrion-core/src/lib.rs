@@ -1,4 +1,16 @@
-//! Lyrion core domain models and shared contracts.
+//! Lyrion core domain models, error types, IPC DTOs and repository boundaries.
 //!
-//! M0 skeleton only: domain types and IPC contracts are intentionally not
-//! implemented yet. See `Folia-Research/architecture/` for the frozen design.
+//! `lyrion-core` has no I/O, SQLite, audio, network or Tauri dependencies.
+
+pub mod domain;
+pub mod error;
+pub mod paths;
+pub mod types;
+
+pub use domain::*;
+pub use error::{ApiError, ApiErrorCode, ApiResult};
+pub use paths::*;
+pub use types::*;
+
+/// Contract major version for `BootstrapData.apiVersion`.
+pub const API_VERSION: u32 = 1;

@@ -20,6 +20,10 @@ const ALLOWED = new Set([
 ]);
 const APPROVED_EXCEPTIONS = new Map([
   ["Unicode-3.0", "M0-D2 approved exception; retain notices"],
+  [
+    "BlueOak-1.0.0",
+    "M1-T6 dev-only transitive (jsdom@31.3.0 -> lru-cache@11.6.3); separate exception pending owner confirmation; never enters runtime bundle",
+  ],
 ]);
 const DENY_TOKENS = ["GPL", "AGPL", "LGPL", "SSPL", "BUSL", "Proprietary"];
 

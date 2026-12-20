@@ -2334,7 +2334,10 @@ version = "0.1.0"
 dependencies = [
  "lyrion-core",
  "rusqlite",
+ "serde_json",
  "sha2",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]
@@ -2357,8 +2360,11 @@ dependencies = [
  "lyrion-core",
  "md-5",
  "reqwest",
+ "sha2",
+ "symphonia",
  "tokio",
  "url",
+ "uuid",
  "walkdir 3.1.1",
 ]
 

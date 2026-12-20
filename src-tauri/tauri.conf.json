@@ -10,6 +10,12 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "appDirectoriesOverride": {
+      "data": "$DATA/Lyrion",
+      "localData": "$LOCALDATA/Lyrion",
+      "cache": "$CACHE/Lyrion",
+      "log": "$DATA/Lyrion/logs"
+    },
     "windows": [
       {
         "label": "main",

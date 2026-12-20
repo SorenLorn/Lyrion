@@ -19,3 +19,6 @@ futures-util.workspace = true
 bytes.workspace = true
 lofty.workspace = true
 walkdir.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+symphonia.workspace = true

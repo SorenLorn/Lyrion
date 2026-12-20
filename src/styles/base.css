@@ -23,27 +23,41 @@ body {
   color: var(--text-primary);
 }
 
-.m0-shell {
+.m1-shell {
   display: grid;
   place-content: center;
   min-height: 100vh;
   padding: 24px;
-  gap: 8px;
+  gap: 10px;
   text-align: center;
 }
 
-.m0-shell h1 {
+.m1-shell h1 {
   margin: 0;
   color: var(--accent);
   font-weight: 650;
 }
 
-.m0-shell p {
+.m1-shell p,
+.m1-shell li {
   margin: 0;
   color: var(--text-secondary);
 }
 
-.m0-note {
+.m1-shell ul {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  display: grid;
+  gap: 4px;
+}
+
+.m1-subtitle {
+  font-weight: 600;
+}
+
+.m1-note {
+  max-width: 520px;
   font-size: 0.875rem;
   opacity: 0.85;
 }

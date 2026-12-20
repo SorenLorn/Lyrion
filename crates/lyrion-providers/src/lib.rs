@@ -1,3 +1,9 @@
-//! Lyrion music provider adapters (Local + Navidrome).
+//! Lyrion music provider infrastructure (M1: local scanning only).
 //!
-//! M0 skeleton only: no provider adapters or network calls are implemented yet.
+//! Provider adapters do not access SQLite directly; persistence goes through
+//! `lyrion_core::ProviderRepository` injected by the Host. Navidrome is not
+//! implemented in M1.
+
+pub mod local;
+
+pub use local::{compute_fingerprint, scan_root, ExtensionClass};

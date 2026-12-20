@@ -61,7 +61,7 @@
 - `crates/lyrion-audio/src/lib.rs`：导出 POC 输出模块与类型（替换 M0 空注释）。
 - `crates/lyrion-audio/src/bin/m2a-poc.rs`（新增）：CLI 验证工具（`--list`/`--play`/`--matrix`/`--cycles`/`--error-tests`）。
 - `crates/lyrion-audio/tests/callback_realtime.rs`（新增）：计数分配器集成测试（回调路径零堆分配/零 panic/任意长度）。
-- 其它：`M1_REPORT.md`、`M2A_POC_REPORT.md`、架构文档/变更记录（见 §13）。
+- 其它：`M1_REPORT.md`、`M2A_POC_REPORT.md`、架构文档/变更记录（见 §12 与 `M2A_CHANGELOG.md`）。
 
 ### 4.2 依赖变化
 - 新增外部 crate：**无**（仅使用已有 `cpal 0.18.2`、`lyrion-core` 与标准库；无 `clap`/`anyhow` 等 POC 辅助依赖，CLI 手写解析）。

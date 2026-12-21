@@ -3,7 +3,7 @@
 > 阶段：M2-C.1（M2-C 缺陷修复与验收）
 > 仓库：https://github.com/SorenLorn/Lyrion
 > 基线：M2-C 代码 `eeaa93b`、M2-C 文档 `266b097`
-> 本阶段代码/文档提交：待 CI 完成后记录（见 §5）
+> 本阶段代码/文档提交：代码 `0aa5866`、文档 `7b145ec`（CI 结果见 §5）
 > 日期：2026-12-21
 
 ---
@@ -129,10 +129,13 @@
 
 ## 5. GitHub Actions 结果及链接
 
-> 本节在提交推送并确认 GitHub Actions 实际运行结果后更新。
-
-- 状态：待 CI 运行确认
-- Run URL：待补充
+- **工作流**：`CI`（`.github/workflows/ci.yml`），触发方式：push 到 `main`
+- **Run URL**：https://github.com/SorenLorn/Lyrion/actions/runs/50807743891
+- **提交**：`7b145ec`（包含 M2-C.1 代码提交 `0aa5866` 与文档提交 `7b145ec`）
+- **运行结果**：`completed` / **`success`**
+  - **Rust checks (Windows)**：`success`（14/14 steps）：Rustfmt、Clippy（`-D warnings`）、Cargo test、Cargo check、Rust license gate、Cargo deny (licenses)、Cargo deny (bans)、Cargo audit 全部通过
+  - **Frontend checks**：`success`（11/11 steps）：`npm ci`、TypeScript typecheck、Vitest、Vite build、Frontend license gate 全部通过
+- **说明**：上一 M2-C 基线 run（`50804586544`，commit `266b097`）的失败步骤为 `Rustfmt`；本次 M2-C.1 已通过 `cargo fmt --all` 修复并在此 run 中通过 Rustfmt 及后续全部步骤。
 
 ---
 

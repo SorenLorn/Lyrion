@@ -254,8 +254,9 @@ export interface PlaybackStateSnapshot {
   atUnixMs: number;
   durationMs: number | null;
   epoch: number;
-  requestId: number;
+  requestId: number | null;
   revision: number;
+  errorRevision: number | null;
   volume: number;
   muted: boolean;
   outputDevice: OutputDevice | null;
@@ -289,13 +290,15 @@ export interface PlayerProgress {
   durationMs: number | null;
   atUnixMs: number;
   epoch: number;
-  requestId: number;
+  revision: number;
+  requestId: number | null;
 }
 
 export interface PlayerTrackEnded {
   trackId: Id | null;
   epoch: number;
-  requestId: number;
+  revision: number;
+  requestId: number | null;
   atUnixMs: number;
 }
 
@@ -306,7 +309,8 @@ export interface PlayerErrorEvent {
   details: Record<string, unknown> | null;
   trackId: Id | null;
   epoch: number;
-  requestId: number;
+  revision: number;
+  requestId: number | null;
   atUnixMs: number;
 }
 
@@ -314,14 +318,16 @@ export interface PlayerDeviceEvent {
   deviceId: string | null;
   name: string;
   epoch: number;
-  requestId: number;
+  revision: number;
+  requestId: number | null;
   atUnixMs: number;
 }
 
 export interface PlayerUnderrunEvent {
   countDelta: number;
   epoch: number;
-  requestId: number;
+  revision: number;
+  requestId: number | null;
   atUnixMs: number;
 }
 

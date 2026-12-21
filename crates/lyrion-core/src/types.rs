@@ -554,8 +554,9 @@ pub struct PlaybackStateSnapshot {
     pub at_unix_ms: i64,
     pub duration_ms: Option<u64>,
     pub epoch: u64,
-    pub request_id: u64,
+    pub request_id: Option<u64>,
     pub revision: u64,
+    pub error_revision: Option<u64>,
     pub volume: f64,
     pub muted: bool,
     pub output_device: Option<OutputDevice>,
@@ -572,8 +573,9 @@ impl PlaybackStateSnapshot {
             at_unix_ms: now_ms,
             duration_ms: None,
             epoch: 0,
-            request_id: 0,
+            request_id: None,
             revision: 0,
+            error_revision: None,
             volume: 1.0,
             muted: false,
             output_device: None,
@@ -995,7 +997,8 @@ mod tests {
         let value = serde_json::to_value(&boot).unwrap();
         assert_eq!(value["apiVersion"], json!(1));
         assert!(value["player"].get("trackId").is_some());
-        assert!(value["player"].get("requestId").is_some());
+        assert_eq!(value["player"]["requestId"], json!(null));
+        assert_eq!(value["player"]["errorRevision"], json!(null));
         assert!(value.get("window").is_none());
         assert!(value["player"].get("shouldShowNow").is_none());
     }

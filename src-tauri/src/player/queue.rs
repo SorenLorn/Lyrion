@@ -64,14 +64,22 @@ impl QueueModel {
         self.bump_revision();
     }
 
+    /// Current queue entry (item index), used by queue snapshot tests and the
+    /// eventual PlayerService snapshot sync. Kept as part of the queue API even
+    /// though the audio engine is the authoritative source for playback state.
+    #[allow(dead_code)]
     pub fn current_track(&self) -> Option<&TrackSummary> {
         self.current_index.and_then(|i| self.items.get(i as usize))
     }
 
+    /// Current track id in the queue (item identity, not shuffled position).
+    #[allow(dead_code)]
     pub fn current_track_id(&self) -> Option<String> {
         self.current_track().map(|t| t.id.clone())
     }
 
+    /// Current queue item duration in milliseconds.
+    #[allow(dead_code)]
     pub fn current_duration_ms(&self) -> Option<u64> {
         self.current_track()
             .and_then(|t| t.duration_ms)

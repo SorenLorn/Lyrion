@@ -256,11 +256,12 @@
   "durationMs": 215000,
   "atUnixMs": 1770000000000,
   "epoch": 3,
-  "requestId": 17
+  "revision": 12,
+  "requestId": null
 }
 ```
 
-- **性能说明**：1 Hz 事件对 Tauri IPC 无压力；前端用 `atUnixMs` 与 `positionMs` 本地插值，**不得**前端自行计时替代权威位置。
+- **性能说明**：1 Hz 事件对 Tauri IPC 无压力；前端用 `atUnixMs` 与 `positionMs` 本地插值，**不得**前端自行计时替代权威位置。`requestId` 恒为 `null`（周期事件无命令来源）；同一 `(epoch, revision)` 下多个 tick 合法。
 
 ### 3.3 `player:track-ended`
 
@@ -268,10 +269,10 @@
 - **载荷**：
 
 ```json
-{ "trackId": "trk_01", "epoch": 3, "requestId": 17, "atUnixMs": 1770000000123 }
+{ "trackId": "trk_01", "epoch": 3, "revision": 12, "requestId": 17, "atUnixMs": 1770000000123 }
 ```
 
-- **语义**：PlayerService 收到后按 repeat/shuffle 决策：自动 `next`（`Repeat::All/One` 或队列还有下一首）或停止（`Repeat::Off` 到队尾）。**事件先于自动 next 的状态事件发出**，前端可先展示"本曲结束"，再由 `player:state` 展示新曲。
+- **语义**：`requestId` 为该结束世代的 epoch-origin（可追溯时），否则为 `null`；`revision` 为结束状态发布版本。PlayerService 收到后按 repeat/shuffle 决策：自动 `next`（`Repeat::All/One` 或队列还有下一首）或停止（`Repeat::Off` 到队尾）。**事件先于自动 next 的状态事件发出**，前端可先展示"本曲结束"，再由 `player:state` 展示新曲。事件丢失/超时时，PlayerService 从权威 `Ended` 快照**补偿合成**同一格式事件，`(epoch, trackId)` 幂等保证同一结束最多收到一次。
 
 ### 3.4 `player:error`
 
@@ -286,35 +287,36 @@
   "details": null,
   "trackId": "trk_01",
   "epoch": 3,
+  "revision": 12,
   "requestId": 17,
   "atUnixMs": 1770000000123
 }
 ```
 
-- **语义**：错误分类见架构文档 §4.6。状态变更类错误同时伴随 `player:state`（status=`error`）；反馈型错误不改变状态。前端按 `code` 展示，`retryable=true` 时提供重试。
+- **语义**：`trackId` 为错误产生时引擎捕获的曲目身份（可为 `null`：无活动曲目/系统错误），PlayerService **不得**用当前队列推断替换；`revision` 为错误发生时的状态发布版本（`error_revision`），`requestId` 为错误来源命令/epoch-origin 或 `null`。同步命令失败由 PlayerService 根据命令 `Err` 发**恰一条**；异步失败来自 critical `Error` 事件或快照补偿，有界去重集合保证同错误 occurrence 恰一条、真实新错误不被吞。错误分类见架构文档 §4.6。状态变更类错误同时伴随 `player:state`（status=`error`）；反馈型错误不改变状态。前端按 `code` 展示，`retryable=true` 时提供重试。
 
 ### 3.5 `player:device`
 
 - **触发**：输出设备变化（引擎 `DeviceChanged`，含自动恢复后的实际设备）。
-- **载荷**：`{ "deviceId": "speaker-1", "name": "Speakers", "epoch": 3, "requestId": 17, "atUnixMs": ... }`
+- **载荷**：`{ "deviceId": "speaker-1", "name": "Speakers", "epoch": 3, "revision": 12, "requestId": 17, "atUnixMs": ... }`（`requestId` 为设备命令来源时 `Some`，异步恢复为 `null`）
 - **用途**：设备切换/恢复后前端刷新设备显示。
 
 ### 3.6 `player:underrun`
 
 - **触发**：引擎 `Underrun`（缓冲不足）。
-- **载荷**：`{ "countDelta": 2, "epoch": 3, "requestId": 17, "atUnixMs": ... }`
+- **载荷**：`{ "countDelta": 2, "epoch": 3, "revision": 12, "requestId": null, "atUnixMs": ... }`
 - **语义**：**反馈型，不改状态**。用于诊断面板；播放继续（引擎填零）。
 
 ### 3.7 事件一览表
 
 | 事件 | 频率 | 载荷核心字段 | 状态影响 |
 | --- | --- | --- | --- |
-| `player:state` | 状态变化时 | 完整快照（含 epoch/requestId/revision） | 权威镜像 |
-| `player:progress` | 1 Hz（仅 Playing） | positionMs/durationMs/atUnixMs/epoch/requestId | 无（位置权威源） |
-| `player:track-ended` | 曲目结束 | trackId/epoch/requestId | 触发 next 决策 |
-| `player:error` | 出错时 | code/message/retryable/trackId/epoch/requestId | 按分类（见 §4.6） |
-| `player:device` | 设备变化 | deviceId/name/epoch/requestId | 无（反馈） |
-| `player:underrun` | 欠载时 | countDelta/epoch/requestId | 无（反馈） |
+| `player:state` | 状态变化时 | 完整快照（含 epoch/requestId/revision/errorRevision） | 权威镜像 |
+| `player:progress` | 1 Hz（仅 Playing） | positionMs/durationMs/atUnixMs/epoch/revision/requestId(null) | 无（位置权威源） |
+| `player:track-ended` | 曲目结束 | trackId/epoch/revision/requestId | 触发 next 决策 |
+| `player:error` | 出错时 | code/message/retryable/trackId/epoch/revision/requestId | 按分类（见 §4.6） |
+| `player:device` | 设备变化 | deviceId/name/epoch/revision/requestId | 无（反馈） |
+| `player:underrun` | 欠载时 | countDelta/epoch/revision/requestId | 无（反馈） |
 
 ---
 
@@ -325,28 +327,31 @@
 | 字段 | 职责 | 递增时机 |
 | --- | --- | --- |
 | `epoch` | 音频世代：隔离不同 PCM 数据与旧曲事件 | 引擎每次 `Load`/Seek（含自动续播/重播）切换 Epoch |
-| `requestId` | 命令归因：标识驱动本次状态变化/事件的操作 | PlayerService 对**播放影响命令**递增：`load/play/pause/stop/seek/set_volume/set_muted/set_output_device/next/previous/set_queue` 及 `TrackEnded` 自动续播。纯队列设置（`set_repeat`/`set_shuffle`）不递增 `requestId`（队列变化用 `queue.revision` 标识，避免旧 `requestId` 的进度事件被前端误判过期） |
+| `requestId` | 命令归因：标识驱动本次状态变化/事件的操作（`Option<u64>`，IPC 为 `number | null`，**禁止 0 哨兵**） | PlayerService 对**播放影响命令**分配 `Some(next_request_id())`：`load/play/pause/stop/seek/set_volume/set_muted/set_output_device/next/previous/set_queue` 及 `TrackEnded` 自动续播、Repeat::One 自动重播。纯队列设置（`set_repeat`/`set_shuffle`）不递增 `requestId`（队列变化用 `queue.revision` 标识）。`null` 表示无命令来源（周期事件/系统故障/不可追溯） |
 | `revision` | 同一 Epoch 内的状态发布顺序（引擎）与队列变更顺序（`queue.revision`） | 引擎 `publish_state` 每次状态发布递增；队列每次变更递增 |
 
-### 4.2 事件归因机制（修复“全局最新 requestId”问题）
+### 4.2 事件归因机制（产生时来源 + 补偿对账，v3）
 
-M2-C.1 之前，`PlayerLoopState::on_engine_event()` 用处理时的全局最新 `self.request_id` 标记所有事件，会把旧请求/旧 epoch 的事件错误标成新请求。现设计（无引擎 API 改动，使用现有 `AudioEvent` 携带的 `epoch` 与同步命令语义）：
+M2-C.1 的 `epoch_owners` 查表归因被移除。引擎在**事件产生时**携带来源信息（`AudioEventMeta { epoch, revision, request_id }`），PlayerService **原样转发，不在消费时重新归因**：
 
-1. **同步命令事件**：PlayerService 在执行任何引擎命令前，先以“无归因模式”（按事件自身 epoch 查表）排空通道中已有事件，避免旧事件被计入新命令；引擎命令返回后，将该命令同步产生的引擎事件统一标记为该命令的 `requestId`，再返回 ack。
-2. **异步事件**：PlayerService 维护 `epoch → requestId` 归属表（`epoch_owners`）。每次引擎命令完成后记录当前 `epoch` 的归属；解码晚到结果（`StateChanged`）、`PositionTick`、`TrackEnded` 等携带 `epoch` 的事件按自身 `epoch` 查表归因，**旧 epoch 永远保留旧 `requestId`**。
-3. **不携带 epoch 的事件**（`Error`/`DeviceChanged`/`Underrun`）：取当前引擎快照的 `epoch` 查表归因；若查不到归属则 `requestId = 0`，不猜测最新请求。
-4. **自动续播**（`TrackEnded`）：分配新的 `requestId`，新 Epoch 归属该新请求，保证新曲事件不会因 `requestId` 偏小而异常。
-5. **`player:progress` / `player:error` / `player:device` / `player:underrun`** 载荷均带 `requestId`，与 `epoch` 一同用于前端校验。
+1. **产生时来源**：`StateChanged`/`TrackEnded`/`Error`/`DeviceChanged` 等事件在引擎产生时即携带 `epoch/revision/request_id/track_id`（`requestId` 为命令同步 `Some(cmd)`、epoch-origin 可追溯 `Some(origin)` 或不可追溯 `null`）。同步命令失败只返回 `Err`，引擎不再发 `Error` 事件。
+2. **状态新鲜度去重**：`player:state` 按 `(epoch, revision)` 严格大于已转发版本去重；同版本/旧版本不再转发。
+3. **TrackEnded 补偿对账**：PlayerService 每轮循环读取权威 `engine.snapshot()`；若 `status == Ended` 且 `(epoch, track_id)` 未处理，补偿合成一次 `player:track-ended` 并执行队列动作。旧 epoch 晚到事件（`meta.epoch < snapshot.epoch`）与重复键一律忽略。**不依赖 TrackEnded 事件一定送达**。
+4. **Error 补偿对账**：快照携带 `error`/`error_revision` 时，按 `ErrorSig { epoch, error_revision, code, message }` 有界去重（容量 128，FIFO），事件丢失/超时由快照补偿合成恰一条 `player:error`；同步命令 `Err` 由 PlayerService 合成恰一条（`trackId` 取引擎快照，不得取队列）。
+5. **自动续播**（`TrackEnded`）：分配新的 `requestId`，新 Epoch 由该新请求驱动；Repeat::One 重播使用同一 `Some(rid)` 执行 `seek(0)+play()`，失败发恰一条 `player:error`，不报伪成功。
+6. **`player:progress` / `player:error` / `player:device` / `player:underrun`** 载荷均带 `epoch/revision/requestId`（`requestId` 按来源规则，可为 `null`）。
 
 ### 4.3 前端新鲜度与丢弃规则
 
-前端统一在事件监听层（`subscribePlayerEvents` 回调 / 状态层）应用；`src/lib/ipc.ts` 提供纯函数 `isStalePlaybackEvent(known, incoming)`：
+前端按**事件类别**分别处理（替代统一 `isStalePlaybackEvent` 单一闸门）：
 
-1. **epoch**：丢弃 `epoch < 当前已知 epoch` 的任何 `player:state` / `player:progress` / `player:track-ended` 事件（旧曲/旧 Seek 数据）。
-2. **revision**：同一 `epoch` 下丢弃 `revision < 当前已知 revision` 的 `player:state` 快照。
-3. **requestId**：用于把命令、ack 快照与随后事件关联到同一次用户操作；**不作为全局单调新鲜度闸门**（`requestId` 仅对播放影响命令递增）。
-4. **队列**：以命令返回的 `QueueSnapshot`/`PlayerStateView` 为准，按 `queue.revision` 单调更新；`player:state` 不包含队列载荷。
-5. **命令与事件的顺序**：事件可能在命令 ack 之前或之后到达；前端以 `epoch`/`revision` 判定状态新旧，以 `requestId` 关联操作。
+1. **`player:state`**：仅接受 `(epoch, revision)` 严格大于已知版本的状态；同版本/旧版本忽略；更新已知版本。
+2. **`player:progress`**：仅拒绝旧状态上下文（`epoch < known.epoch`，或同 epoch 且 `revision < known.revision`）；**不因 revision 相等丢弃**（同版本多 tick 合法）；乱序可按 `atUnixMs` 忽略更旧 tick。
+3. **`player:track-ended`**：`epoch < known.epoch` 时忽略（旧曲结束不污染新曲）；否则处理一次（后端已保证同一 `(epoch, trackId)` 至多一次，前端仍应幂等）。
+4. **`player:error`**：**不按 revision 丢弃**；`epoch < known.epoch` 时不展示为当前曲目错误、不污染当前 UI（可记入诊断日志）；`epoch == known.epoch` 时按事件自身 `trackId` 归属，不强行挂到当前队列曲目；相同 `ErrorSig` 幂等展示。
+5. **`player:device` / `player:underrun`**：不按 revision 丢弃；按到达顺序应用（设备后者生效、欠载累加 `countDelta`）。
+6. **`requestId`**：仅用于关联展示/诊断追踪，**绝不**作为全局事件新鲜度排序/丢弃依据；**禁止 0 哨兵**（真实 id 从 1 递增，`null` 表示无来源）。
+7. **队列**：以命令返回的 `QueueSnapshot`/`PlayerStateView` 为准，按 `queue.revision` 单调更新；`player:state` 不包含队列载荷。
 
 ---
 
@@ -379,7 +384,7 @@ const off = await ipc.subscribePlayerEvents({
 off();
 ```
 
-- `isStalePlaybackEvent(known, incoming)` 为前端新鲜度过滤纯函数（旧 epoch 或同 epoch 更小 revision 返回 `true`）。
+- `isStalePlaybackEvent(known, incoming)` 为前端**状态上下文**新鲜度过滤纯函数（旧 epoch 或同 epoch 更小 revision 返回 `true`）；`player:state` 用 `(epoch,revision)` 严格大于接受，`player:progress` 仅拒绝旧上下文；error/device/underrun 不按 revision 丢弃（分类规则见 §4.3）。
 - `test/mockIpc.ts` 扩展 `emitPlayerEvent(event, payload)` 以在测试中模拟 6 类事件（含乱序/迟到场景），供前端契约测试。
 
 **约束**：前端不得直接 `invoke` 未在 `IpcBridge` 声明的命令；不得在组件内直接访问 `@tauri-apps/api` 绕过桥接；事件监听必须通过 `subscribePlayerEvents` 或桥接抽象完成。

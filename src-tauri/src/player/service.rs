@@ -7,7 +7,8 @@
 //! engine events into `player:*` Tauri events. It never touches the audio
 //! callback path.
 
-use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,12 +17,13 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, SendTimeoutError, Sender};
 use lyrion_audio::{
-    AudioEngine, AudioEngineHandle, AudioError, AudioEvent, AudioSource, EngineOptions,
+    AudioCommand, AudioEngine, AudioEngineHandle, AudioError, AudioEvent, AudioEventKind,
+    AudioSource, EngineOptions,
 };
 use lyrion_core::{
-    ApiError, ApiErrorCode, ApiResult, PlaybackStateSnapshot, PlayerStateView, ProviderRepository,
-    QueueContext, QueueContextType, QueueSnapshot, RepeatMode, TrackAvailability, TrackDetail,
-    TrackSummary,
+    ApiError, ApiErrorCode, ApiResult, PlaybackStateSnapshot, PlaybackStatus, PlayerStateView,
+    ProviderRepository, QueueContext, QueueContextType, QueueSnapshot, RepeatMode,
+    TrackAvailability, TrackDetail, TrackSummary,
 };
 use lyrion_db::Db;
 use tauri::{AppHandle, Emitter};
@@ -40,6 +42,119 @@ pub const PLAYER_LOOP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
 /// Event loop wake-up interval when no command is pending.
 const TICK_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Loop exit signal sent by the player loop thread once its business state is
+/// released. Mirrors the audio control thread's `LoopExit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlayerLoopExit {
+    Done,
+    Panicked(String),
+}
+
+/// Identity of one finished playback generation. `epoch` distinguishes each
+/// Load/Seek/auto-replay playback generation; `track_id` prevents cross-track
+/// confusion within the same epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EndedKey {
+    epoch: u64,
+    track_id: Option<String>,
+}
+
+/// Bounded FIFO of recently processed end-of-track keys (dedup for the
+/// TrackEnded compensation path). See `docs/M2C3_DESIGN.md` §4.2.6.
+const RECENT_ENDED_CAPACITY: usize = 64;
+
+struct RecentEndedSet {
+    order: VecDeque<EndedKey>,
+    set: HashSet<EndedKey>,
+}
+
+impl RecentEndedSet {
+    /// Returns true if this key was not processed before (new ending).
+    fn mark_if_new(&mut self, key: EndedKey) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        if self.order.len() == RECENT_ENDED_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+        true
+    }
+}
+
+/// Signature of one error occurrence. `revision` is the revision at which the
+/// error was first published (engine `error_revision` / Error event meta).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ErrorSig {
+    epoch: u64,
+    revision: u64,
+    code: ApiErrorCode,
+    message: String,
+}
+
+/// Bounded FIFO of recently announced error signatures (dedup for engine
+/// Error events and snapshot error compensation). See §4.3.3.
+const RECENT_ERROR_CAPACITY: usize = 128;
+
+struct RecentErrorSet {
+    order: VecDeque<ErrorSig>,
+    set: HashSet<ErrorSig>,
+}
+
+impl RecentErrorSet {
+    /// Returns true if this signature was not announced before (new error).
+    fn mark_if_new(&mut self, sig: ErrorSig) -> bool {
+        if self.set.contains(&sig) {
+            return false;
+        }
+        if self.order.len() == RECENT_ERROR_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(sig.clone());
+        self.set.insert(sig);
+        true
+    }
+}
+
+/// Signature of a synchronous command failure that did not produce a snapshot
+/// error (pure validation/resolution failures). Dedup is per request id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommandErrorKey {
+    request_id: u64,
+    code: ApiErrorCode,
+    message: String,
+}
+
+/// Bounded FIFO of recently synthesized command errors.
+const RECENT_COMMAND_ERROR_CAPACITY: usize = 64;
+
+struct RecentCommandErrorSet {
+    order: VecDeque<CommandErrorKey>,
+    set: HashSet<CommandErrorKey>,
+}
+
+impl RecentCommandErrorSet {
+    /// Returns true if this command error was not announced before.
+    fn mark_if_new(&mut self, key: CommandErrorKey) -> bool {
+        if self.set.contains(&key) {
+            return false;
+        }
+        if self.order.len() == RECENT_COMMAND_ERROR_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.set.insert(key);
+        true
+    }
+}
 
 /// Commands dispatched from the Tauri layer to the PlayerService event loop.
 pub enum PlayerCommand {
@@ -255,14 +370,19 @@ pub(crate) trait EngineControl: Send + Sync {
         start_ms: u64,
         autoplay: bool,
         track_id: Option<String>,
+        request_id: Option<u64>,
     ) -> Result<(), AudioError>;
-    fn play(&self) -> Result<(), AudioError>;
-    fn pause(&self) -> Result<(), AudioError>;
-    fn stop(&self) -> Result<(), AudioError>;
-    fn seek(&self, position_ms: u64) -> Result<(), AudioError>;
-    fn set_volume(&self, volume: f32) -> Result<(), AudioError>;
-    fn set_muted(&self, muted: bool) -> Result<(), AudioError>;
-    fn set_output_device(&self, device_id: Option<String>) -> Result<(), AudioError>;
+    fn play(&self, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn pause(&self, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn stop(&self, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn seek(&self, position_ms: u64, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn set_volume(&self, volume: f32, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn set_muted(&self, muted: bool, request_id: Option<u64>) -> Result<(), AudioError>;
+    fn set_output_device(
+        &self,
+        device_id: Option<String>,
+        request_id: Option<u64>,
+    ) -> Result<(), AudioError>;
 }
 
 impl EngineControl for AudioEngineHandle {
@@ -276,36 +396,50 @@ impl EngineControl for AudioEngineHandle {
         start_ms: u64,
         autoplay: bool,
         track_id: Option<String>,
+        request_id: Option<u64>,
     ) -> Result<(), AudioError> {
-        AudioEngineHandle::load(self, source, start_ms, autoplay, track_id)
+        self.send_command(
+            AudioCommand::Load {
+                source,
+                start_ms,
+                autoplay,
+                gain: 1.0,
+                track_id,
+            },
+            request_id,
+        )
     }
 
-    fn play(&self) -> Result<(), AudioError> {
-        AudioEngineHandle::play(self)
+    fn play(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::Play, request_id)
     }
 
-    fn pause(&self) -> Result<(), AudioError> {
-        AudioEngineHandle::pause(self)
+    fn pause(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::Pause, request_id)
     }
 
-    fn stop(&self) -> Result<(), AudioError> {
-        AudioEngineHandle::stop(self)
+    fn stop(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::Stop, request_id)
     }
 
-    fn seek(&self, position_ms: u64) -> Result<(), AudioError> {
-        AudioEngineHandle::seek(self, position_ms)
+    fn seek(&self, position_ms: u64, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::Seek { position_ms }, request_id)
     }
 
-    fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
-        AudioEngineHandle::set_volume(self, volume)
+    fn set_volume(&self, volume: f32, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::SetVolume { volume }, request_id)
     }
 
-    fn set_muted(&self, muted: bool) -> Result<(), AudioError> {
-        AudioEngineHandle::set_muted(self, muted)
+    fn set_muted(&self, muted: bool, request_id: Option<u64>) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::SetMuted { muted }, request_id)
     }
 
-    fn set_output_device(&self, device_id: Option<String>) -> Result<(), AudioError> {
-        AudioEngineHandle::set_output_device(self, device_id)
+    fn set_output_device(
+        &self,
+        device_id: Option<String>,
+        request_id: Option<u64>,
+    ) -> Result<(), AudioError> {
+        self.send_command(AudioCommand::SetOutputDevice { device_id }, request_id)
     }
 }
 
@@ -313,15 +447,28 @@ impl EngineControl for AudioEngineHandle {
 /// tests).
 pub(crate) trait EventSink: Send + Sync {
     fn emit(&self, event: &str, payload: serde_json::Value);
+
+    /// Release the underlying emit capability. The player loop calls this during
+    /// shutdown before waiting for the loop to exit so residual emits become
+    /// no-ops instead of holding Tauri handles.
+    fn close(&self) {}
 }
 
 struct TauriEventSink {
-    app: AppHandle,
+    app: std::sync::Mutex<Option<AppHandle>>,
 }
 
 impl EventSink for TauriEventSink {
     fn emit(&self, event: &str, payload: serde_json::Value) {
-        let _ = self.app.emit(event, payload);
+        if let Ok(Some(app)) = self.app.lock().map(|guard| guard.clone()) {
+            let _ = app.emit(event, payload);
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.app.lock() {
+            let _ = guard.take();
+        }
     }
 }
 
@@ -330,8 +477,9 @@ pub struct PlayerService {
     handle: PlayerServiceHandle,
     engine: Option<AudioEngine>,
     join: Option<JoinHandle<()>>,
-    loop_done: Receiver<()>,
+    loop_done: Receiver<PlayerLoopExit>,
     shutdown_flag: Arc<AtomicBool>,
+    sink: Arc<dyn EventSink>,
 }
 
 impl PlayerService {
@@ -341,7 +489,9 @@ impl PlayerService {
         let engine = AudioEngine::start(options).map_err(|e| e.to_api_error())?;
         let engine_handle = engine.handle();
         let engine_events = engine.events();
-        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app });
+        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink {
+            app: std::sync::Mutex::new(Some(app)),
+        });
         Self::start_inner(
             Arc::new(engine_handle),
             engine_events,
@@ -359,27 +509,53 @@ impl PlayerService {
         sink: Arc<dyn EventSink>,
     ) -> ApiResult<Self> {
         let (cmd_tx, cmd_rx) = bounded::<PlayerCommand>(COMMAND_CHANNEL_CAPACITY);
-        let (done_tx, loop_done) = bounded::<()>(1);
+        let (done_tx, loop_done) = bounded::<PlayerLoopExit>(1);
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let flag_clone = Arc::clone(&shutdown_flag);
+        let sink_clone = Arc::clone(&sink);
 
         let join = thread::Builder::new()
             .name("lyrion-player-loop".to_string())
             .spawn(move || {
-                let mut state = PlayerLoopState {
-                    engine: engine_control,
-                    engine_events,
-                    cmd_rx,
-                    db,
-                    queue: QueueModel::empty(),
-                    sink,
-                    request_id: 0,
-                    epoch_owners: HashMap::new(),
-                    shutdown: false,
-                    shutdown_flag: flag_clone,
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    let mut state = PlayerLoopState {
+                        engine: engine_control,
+                        engine_events,
+                        cmd_rx,
+                        db,
+                        queue: QueueModel::empty(),
+                        sink,
+                        request_id: 0,
+                        shutdown: false,
+                        shutdown_flag: flag_clone,
+                        recent_ended: RecentEndedSet {
+                            order: VecDeque::new(),
+                            set: HashSet::new(),
+                        },
+                        recent_errors: RecentErrorSet {
+                            order: VecDeque::new(),
+                            set: HashSet::new(),
+                        },
+                        recent_command_errors: RecentCommandErrorSet {
+                            order: VecDeque::new(),
+                            set: HashSet::new(),
+                        },
+                        last_forwarded_state: None,
+                    };
+                    state.run();
+                    // Release all business state before signalling done so the
+                    // waiter never observes a live loop.
+                    drop(state);
+                }));
+                let exit = match outcome {
+                    Ok(()) => PlayerLoopExit::Done,
+                    Err(payload) => {
+                        let msg = panic_message(payload);
+                        tracing::error!(panic = %msg, "player loop thread panicked");
+                        PlayerLoopExit::Panicked(msg)
+                    }
                 };
-                state.run();
-                let _ = done_tx.try_send(());
+                let _ = done_tx.try_send(exit);
             })
             .map_err(|e| ApiError::internal(format!("failed to spawn player loop: {e}")))?;
 
@@ -389,6 +565,7 @@ impl PlayerService {
             join: Some(join),
             loop_done,
             shutdown_flag,
+            sink: sink_clone,
         })
     }
 
@@ -401,34 +578,41 @@ impl PlayerService {
     /// Bounded waits:
     /// - the shared `shutdown_flag` is set first and a non-blocking `Shutdown`
     ///   nudge is tried (never blocks even when the command channel is full);
-    /// - the loop completion signal is awaited for at most
+    /// - the sink is closed immediately so residual emits become no-ops and
+    ///   the Tauri handle is released on both the normal and the detach path;
+    /// - the loop completion signal (`PlayerLoopExit`) is awaited for at most
     ///   `PLAYER_LOOP_SHUTDOWN_TIMEOUT` (6 s, covering one in-flight engine
     ///   command ack of up to 5 s plus a loop tick); on timeout the loop is
     ///   detached with a warning rather than waiting forever;
+    /// - the JoinHandle is **always dropped, never joined**: `Done` means the
+    ///   loop's business state is already released, and `Panicked` was logged
+    ///   in the thread; a timeout detaches without joining.
     /// - `AudioEngine::shutdown` then performs the engine's own bounded
-    ///   shutdown (its command ack timeout up to 5 s + 1.5 s control-thread
-    ///   join timeout, detaching only on timeout).
+    ///   shutdown (its command ack timeout up to 5 s + 2 s control-thread
+    ///   done wait, detaching only on timeout).
     pub fn shutdown(mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
         let _ = self.handle.cmd_tx.try_send(PlayerCommand::Shutdown);
+        self.sink.close();
 
-        let loop_finished = match self.loop_done.recv_timeout(PLAYER_LOOP_SHUTDOWN_TIMEOUT) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => true,
-            Err(RecvTimeoutError::Timeout) => false,
-        };
-        if loop_finished {
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
+        match self.loop_done.recv_timeout(PLAYER_LOOP_SHUTDOWN_TIMEOUT) {
+            Ok(PlayerLoopExit::Done) => {}
+            Ok(PlayerLoopExit::Panicked(msg)) => {
+                tracing::error!(panic = %msg, "player loop panicked during shutdown");
             }
-        } else {
-            tracing::warn!(
-                timeout_ms = PLAYER_LOOP_SHUTDOWN_TIMEOUT.as_millis() as u64,
-                "player loop did not exit within timeout; detaching"
-            );
-            // Explicit, bounded fallback; the shutdown flag is already set so
-            // the loop exits as soon as its current engine call returns.
-            let _ = self.join.take();
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = PLAYER_LOOP_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                    "player loop did not exit within timeout; detaching"
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                tracing::warn!("player loop done channel disconnected");
+            }
         }
+        // Unified JoinHandle policy: drop, never join (see
+        // `docs/M2C3_DESIGN.md` §4.4.2).
+        let _ = self.join.take();
 
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
@@ -444,24 +628,25 @@ struct PlayerLoopState {
     queue: QueueModel,
     sink: Arc<dyn EventSink>,
     request_id: u64,
-    /// Maps an engine epoch to the PlayerService request id that created or
-    /// last drove that epoch. Used to attribute asynchronous engine events
-    /// (decoder prepared/failed, EOF, EOS, device/underrun) without ever
-    /// stamping them with an unrelated later request id.
-    epoch_owners: HashMap<u64, u64>,
     shutdown: bool,
     shutdown_flag: Arc<AtomicBool>,
+    recent_ended: RecentEndedSet,
+    recent_errors: RecentErrorSet,
+    recent_command_errors: RecentCommandErrorSet,
+    last_forwarded_state: Option<(u64, u64)>,
 }
 
 impl PlayerLoopState {
     fn run(&mut self) {
         while !self.shutdown && !self.shutdown_flag.load(Ordering::Acquire) {
-            self.drain_engine_events(None);
+            self.drain_engine_events();
+            self.reconcile_snapshot();
             match self.cmd_rx.recv_timeout(TICK_INTERVAL) {
                 Ok(command) => {
                     // Drain anything that arrived while we were idle so it is
                     // attributed by its own epoch, never by this new command.
-                    self.drain_engine_events(None);
+                    self.drain_engine_events();
+                    self.reconcile_snapshot();
                     self.handle_command(command);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -475,105 +660,98 @@ impl PlayerLoopState {
         self.request_id
     }
 
-    fn with_request_id(
-        &self,
-        mut snap: PlaybackStateSnapshot,
-        request_id: u64,
-    ) -> PlaybackStateSnapshot {
-        snap.request_id = request_id;
-        snap
-    }
-
-    fn request_for_epoch(&self, epoch: u64) -> u64 {
-        self.epoch_owners.get(&epoch).copied().unwrap_or(0)
-    }
-
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
         self.sink.emit(event, payload);
     }
 
-    fn emit_state(&self, snapshot: &PlaybackStateSnapshot) {
+    /// Forward a state snapshot, deduplicating by (epoch, revision): only
+    /// snapshots newer than the last forwarded one are announced. Both the
+    /// engine `StateChanged` path and snapshot compensation use this, so the
+    /// same state version is never announced twice.
+    fn forward_state(&mut self, snapshot: &PlaybackStateSnapshot) {
+        let fresh = match self.last_forwarded_state {
+            Some((epoch, revision)) => (snapshot.epoch, snapshot.revision) > (epoch, revision),
+            None => true,
+        };
+        if !fresh {
+            return;
+        }
+        self.last_forwarded_state = Some((snapshot.epoch, snapshot.revision));
         let payload = serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null);
         self.sink.emit("player:state", payload);
     }
 
-    /// Drain engine events. When `attributed` is `Some(request_id)`, the events
-    /// were produced synchronously by that engine command; otherwise each event
-    /// is attributed through its epoch owner.
-    fn drain_engine_events(&mut self, attributed: Option<u64>) {
+    /// Drain engine events.
+    fn drain_engine_events(&mut self) {
         while let Ok(event) = self.engine_events.try_recv() {
-            self.on_engine_event(event, attributed);
+            self.on_engine_event(event);
         }
     }
 
-    fn on_engine_event(&mut self, event: AudioEvent, attributed: Option<u64>) {
-        match event {
-            AudioEvent::StateChanged(snap) => {
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(snap.epoch));
-                let snap = self.with_request_id(snap, rid);
-                self.emit_state(&snap);
-            }
-            AudioEvent::PositionTick {
+    fn on_engine_event(&mut self, event: AudioEvent) {
+        let AudioEvent { meta, kind } = event;
+        match kind {
+            AudioEventKind::StateChanged(snap) => self.forward_state(&snap),
+            AudioEventKind::PositionTick {
                 position_ms,
                 at_unix_ms,
-                epoch,
+                track_id,
+                duration_ms,
             } => {
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(epoch));
                 let payload = serde_json::json!({
-                    "trackId": self.queue.current_track_id(),
+                    "trackId": track_id,
                     "positionMs": position_ms,
-                    "durationMs": self.queue.current_duration_ms(),
+                    "durationMs": duration_ms,
                     "atUnixMs": at_unix_ms,
-                    "epoch": epoch,
-                    "requestId": rid,
+                    "epoch": meta.epoch,
+                    "revision": meta.revision,
+                    "requestId": meta.request_id,
                 });
                 self.emit_json("player:progress", payload);
             }
-            AudioEvent::TrackEnded { track_id, epoch } => {
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(epoch));
-                let payload = serde_json::json!({
-                    "trackId": track_id,
-                    "epoch": epoch,
-                    "requestId": rid,
-                    "atUnixMs": now_ms(),
-                });
-                self.emit_json("player:track-ended", payload);
-                self.auto_advance_after_ended();
+            AudioEventKind::TrackEnded { track_id } => {
+                self.handle_track_ended(meta.epoch, meta.revision, meta.request_id, track_id);
             }
-            AudioEvent::Error(error) => {
-                let snap = self.engine.snapshot();
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(snap.epoch));
+            AudioEventKind::Error { error, track_id } => {
+                let sig = ErrorSig {
+                    epoch: meta.epoch,
+                    revision: meta.revision,
+                    code: error.code,
+                    message: error.message.clone(),
+                };
+                if !self.recent_errors.mark_if_new(sig) {
+                    return;
+                }
                 let payload = serde_json::json!({
                     "code": error.code,
                     "message": error.message,
                     "retryable": error.retryable,
                     "details": null,
-                    "trackId": self.queue.current_track_id(),
-                    "epoch": snap.epoch,
-                    "requestId": rid,
+                    "trackId": track_id,
+                    "epoch": meta.epoch,
+                    "revision": meta.revision,
+                    "requestId": meta.request_id,
                     "atUnixMs": now_ms(),
                 });
                 self.emit_json("player:error", payload);
             }
-            AudioEvent::DeviceChanged { device_id, name } => {
-                let snap = self.engine.snapshot();
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(snap.epoch));
+            AudioEventKind::DeviceChanged { device_id, name } => {
                 let payload = serde_json::json!({
                     "deviceId": device_id,
                     "name": name,
-                    "epoch": snap.epoch,
-                    "requestId": rid,
+                    "epoch": meta.epoch,
+                    "revision": meta.revision,
+                    "requestId": meta.request_id,
                     "atUnixMs": now_ms(),
                 });
                 self.emit_json("player:device", payload);
             }
-            AudioEvent::Underrun { count_delta } => {
-                let snap = self.engine.snapshot();
-                let rid = attributed.unwrap_or_else(|| self.request_for_epoch(snap.epoch));
+            AudioEventKind::Underrun { count_delta } => {
                 let payload = serde_json::json!({
                     "countDelta": count_delta,
-                    "epoch": snap.epoch,
-                    "requestId": rid,
+                    "epoch": meta.epoch,
+                    "revision": meta.revision,
+                    "requestId": meta.request_id,
                     "atUnixMs": now_ms(),
                 });
                 self.emit_json("player:underrun", payload);
@@ -581,38 +759,137 @@ impl PlayerLoopState {
         }
     }
 
-    /// Attribute a synchronous engine command's result and drain the engine
-    /// events it produced under `request_id`.
+    /// Drain engine events produced while (or after) a synchronous command,
+    /// then return the engine snapshot. The engine owns event provenance.
+    ///
+    /// On a command failure, synthesize exactly one `player:error` (the engine
+    /// no longer emits an Error event for synchronous failures). The error
+    /// signature prefers the snapshot's `error_revision` when the engine
+    /// recorded the failure; `trackId` always comes from the engine snapshot,
+    /// never the queue. See `docs/M2C3_DESIGN.md` §4.2.7/§4.3.3.
     fn complete_engine_command(
         &mut self,
         request_id: u64,
         result: ApiResult<()>,
     ) -> ApiResult<PlaybackStateSnapshot> {
-        let snapshot = self.engine.snapshot();
-        self.epoch_owners.insert(snapshot.epoch, request_id);
-        self.drain_engine_events(Some(request_id));
-        result.map(|()| self.with_request_id(snapshot, request_id))
+        self.drain_engine_events();
+        if let Err(error) = &result {
+            self.emit_command_error(request_id, error.clone());
+        }
+        result.map(|()| self.engine.snapshot())
     }
 
-    /// TrackEnded auto-advance: Repeat::All or a following item loads the next
-    /// track; Repeat::Off at the end exposes Ended; Repeat::One replays.
-    fn auto_advance_after_ended(&mut self) {
+    /// Unified TrackEnded handling shared by the engine event path and the
+    /// snapshot compensation path. Guards against stale epochs and
+    /// deduplicates by `(epoch, track_id)`; at most one `player:track-ended`
+    /// and one queue advance per key. See `docs/M2C3_DESIGN.md` §4.2.6.
+    fn handle_track_ended(
+        &mut self,
+        epoch: u64,
+        revision: u64,
+        request_id: Option<u64>,
+        track_id: Option<String>,
+    ) {
+        let snapshot_epoch = self.engine.snapshot().epoch;
+        if epoch < snapshot_epoch {
+            // Stale epoch: the engine already advanced past this generation;
+            // never re-advance the queue from a late/duplicate event.
+            return;
+        }
+        let key = EndedKey {
+            epoch,
+            track_id: track_id.clone(),
+        };
+        if !self.recent_ended.mark_if_new(key) {
+            return;
+        }
+        let payload = serde_json::json!({
+            "trackId": track_id,
+            "epoch": epoch,
+            "revision": revision,
+            "requestId": request_id,
+            "atUnixMs": now_ms(),
+        });
+        self.emit_json("player:track-ended", payload);
+        self.apply_ended_queue_action(epoch);
+    }
+
+    /// Authoritative snapshot compensation: reads `engine.snapshot()` each
+    /// loop round and covers state versions, error occurrences and end-of-track
+    /// that may not have been announced because critical events were lost or
+    /// timed out. See `docs/M2C3_DESIGN.md` §4.2.5/§4.2.6/§4.3.3.
+    fn reconcile_snapshot(&mut self) {
+        let snapshot = self.engine.snapshot();
+
+        // State compensation: announce any state version newer than the last
+        // forwarded one (the engine's snapshot is the authority).
+        self.forward_state(&snapshot);
+
+        // Error compensation: if the engine recorded an error that was not
+        // announced (event lost/timed out), synthesize one player:error.
+        if let Some(error) = &snapshot.error {
+            let revision = snapshot.error_revision.unwrap_or(snapshot.revision);
+            let sig = ErrorSig {
+                epoch: snapshot.epoch,
+                revision,
+                code: error.code,
+                message: error.message.clone(),
+            };
+            if self.recent_errors.mark_if_new(sig) {
+                let payload = serde_json::json!({
+                    "code": error.code,
+                    "message": error.message,
+                    "retryable": error.retryable,
+                    "details": null,
+                    "trackId": snapshot.track_id,
+                    "epoch": snapshot.epoch,
+                    "revision": revision,
+                    "requestId": snapshot.request_id,
+                    "atUnixMs": now_ms(),
+                });
+                self.emit_json("player:error", payload);
+            }
+        }
+
+        // TrackEnded compensation: the snapshot is the authoritative ending
+        // source; cover endings whose critical event was lost or timed out.
+        if snapshot.status == PlaybackStatus::Ended {
+            let key = EndedKey {
+                epoch: snapshot.epoch,
+                track_id: snapshot.track_id.clone(),
+            };
+            if self.recent_ended.mark_if_new(key) {
+                let payload = serde_json::json!({
+                    "trackId": snapshot.track_id,
+                    "epoch": snapshot.epoch,
+                    "revision": snapshot.revision,
+                    "requestId": snapshot.request_id,
+                    "atUnixMs": now_ms(),
+                });
+                self.emit_json("player:track-ended", payload);
+                self.apply_ended_queue_action(snapshot.epoch);
+            }
+        }
+    }
+
+    /// Queue action after a track ended: Repeat::One replays the current track,
+    /// Repeat::All or a following item loads the next item, Repeat::Off at the
+    /// end keeps Ended. See `docs/M2C3_DESIGN.md` §4.2.6 matrix.
+    fn apply_ended_queue_action(&mut self, _epoch: u64) {
         let repeat = self.queue.repeat;
         let next = self.queue.next_index();
         match (repeat, next) {
             (RepeatMode::One, _) => {
                 // Replay current: seek to start and resume.
-                if self.queue.current_index().is_some() {
-                    let request_id = self.next_request_id();
-                    self.drain_engine_events(None);
-                    let _ = self.engine.seek(0);
-                    let _ = self.engine.play();
-                    let _ = self.complete_engine_command(request_id, Ok(()));
+                if self.queue.current_index().is_none() {
+                    tracing::warn!("repeat one has no current queue item; staying ended");
+                    return;
                 }
+                let request_id = self.next_request_id();
+                self.handle_repeat_one_replay(request_id);
             }
             (_, Some(index)) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
                 let _ = self.command_load_index(index, request_id);
             }
             (_, None) => {
@@ -621,11 +898,89 @@ impl PlayerLoopState {
         }
     }
 
+    /// Repeat::One replay: seek to the start and resume with a single shared
+    /// request id. On failure exactly one `player:error` is synthesized and no
+    /// success is reported; the state remains the engine's authority.
+    /// See `docs/M2C3_DESIGN.md` §4.3.2.
+    fn handle_repeat_one_replay(&mut self, request_id: u64) {
+        let seek_result = self
+            .engine
+            .seek(0, Some(request_id))
+            .map_err(|e| e.to_api_error());
+        if let Err(error) = seek_result {
+            self.emit_command_error(request_id, error);
+            return;
+        }
+        let play_result = self
+            .engine
+            .play(Some(request_id))
+            .map_err(|e| e.to_api_error());
+        if let Err(error) = play_result {
+            self.emit_command_error(request_id, error);
+            return;
+        }
+        let _ = self.complete_engine_command(request_id, Ok(()));
+    }
+
+    /// Synthesize exactly one `player:error` for a synchronous command
+    /// failure. Uses the snapshot error signature when the engine recorded
+    /// the error (shared with snapshot compensation); otherwise a per-request
+    /// command-error key. `trackId` comes from the engine snapshot, never
+    /// from the queue. See `docs/M2C3_DESIGN.md` §4.2.7/§4.3.3.
+    fn emit_command_error(&mut self, request_id: u64, error: ApiError) {
+        let snapshot = self.engine.snapshot();
+        if snapshot.error.is_some() {
+            let revision = snapshot.error_revision.unwrap_or(snapshot.revision);
+            let sig = ErrorSig {
+                epoch: snapshot.epoch,
+                revision,
+                code: error.code,
+                message: error.message.clone(),
+            };
+            if !self.recent_errors.mark_if_new(sig) {
+                return;
+            }
+            let payload = serde_json::json!({
+                "code": error.code,
+                "message": error.message,
+                "retryable": error.retryable,
+                "details": null,
+                "trackId": snapshot.track_id,
+                "epoch": snapshot.epoch,
+                "revision": revision,
+                "requestId": Some(request_id),
+                "atUnixMs": now_ms(),
+            });
+            self.emit_json("player:error", payload);
+            return;
+        }
+        let key = CommandErrorKey {
+            request_id,
+            code: error.code,
+            message: error.message.clone(),
+        };
+        if !self.recent_command_errors.mark_if_new(key) {
+            return;
+        }
+        let payload = serde_json::json!({
+            "code": error.code,
+            "message": error.message,
+            "retryable": error.retryable,
+            "details": null,
+            "trackId": snapshot.track_id,
+            "epoch": snapshot.epoch,
+            "revision": snapshot.revision,
+            "requestId": Some(request_id),
+            "atUnixMs": now_ms(),
+        });
+        self.emit_json("player:error", payload);
+    }
+
     fn handle_command(&mut self, command: PlayerCommand) {
         match command {
             PlayerCommand::GetState(reply) => {
                 let view = PlayerStateView {
-                    playback: self.with_request_id(self.engine.snapshot(), self.request_id),
+                    playback: self.engine.snapshot(),
                     queue: self.queue.snapshot(),
                 };
                 let _ = reply.send(Ok(view));
@@ -640,11 +995,11 @@ impl PlayerLoopState {
                 reply,
             } => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let resolved = self.resolve_track(&track_id);
                 let snap = match resolved {
                     Err(error) => {
-                        self.drain_engine_events(None);
+                        self.drain_engine_events();
                         Err(error)
                     }
                     Ok((summary, file_path)) => {
@@ -656,6 +1011,7 @@ impl PlayerLoopState {
                                 start_ms,
                                 autoplay,
                                 Some(track_id),
+                                Some(request_id),
                             )
                             .map_err(|e| e.to_api_error());
                         self.complete_engine_command(request_id, result)
@@ -665,37 +1021,52 @@ impl PlayerLoopState {
             }
             PlayerCommand::Play(reply) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
-                let result = self.engine.play().map_err(|e| e.to_api_error());
+                self.drain_engine_events();
+                let result = self
+                    .engine
+                    .play(Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
             PlayerCommand::Pause(reply) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
-                let result = self.engine.pause().map_err(|e| e.to_api_error());
+                self.drain_engine_events();
+                let result = self
+                    .engine
+                    .pause(Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
             PlayerCommand::Stop(reply) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
-                let result = self.engine.stop().map_err(|e| e.to_api_error());
+                self.drain_engine_events();
+                let result = self
+                    .engine
+                    .stop(Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
             PlayerCommand::Seek { position_ms, reply } => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
-                let result = self.engine.seek(position_ms).map_err(|e| e.to_api_error());
+                self.drain_engine_events();
+                let result = self
+                    .engine
+                    .seek(position_ms, Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
             PlayerCommand::SetVolume { volume, reply } => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let previous = self.engine.snapshot().volume as f32;
-                let applied = self.engine.set_volume(volume).map_err(|e| e.to_api_error());
+                let applied = self
+                    .engine
+                    .set_volume(volume, Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let result = match applied {
                     Err(error) => Err(error),
                     Ok(()) => match self.persist_audio_settings(Some(f64::from(volume)), None) {
@@ -703,7 +1074,7 @@ impl PlayerLoopState {
                         Err(error) => {
                             // Keep Rust engine state equal to the persisted
                             // setting on persistence failure.
-                            let _ = self.engine.set_volume(previous);
+                            let _ = self.engine.set_volume(previous, Some(request_id));
                             Err(error)
                         }
                     },
@@ -713,15 +1084,18 @@ impl PlayerLoopState {
             }
             PlayerCommand::SetMuted { muted, reply } => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let previous = self.engine.snapshot().muted;
-                let applied = self.engine.set_muted(muted).map_err(|e| e.to_api_error());
+                let applied = self
+                    .engine
+                    .set_muted(muted, Some(request_id))
+                    .map_err(|e| e.to_api_error());
                 let result = match applied {
                     Err(error) => Err(error),
                     Ok(()) => match self.persist_audio_settings(None, Some(muted)) {
                         Ok(()) => Ok(()),
                         Err(error) => {
-                            let _ = self.engine.set_muted(previous);
+                            let _ = self.engine.set_muted(previous, Some(request_id));
                             Err(error)
                         }
                     },
@@ -731,17 +1105,17 @@ impl PlayerLoopState {
             }
             PlayerCommand::SetOutputDevice { device_id, reply } => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let result = self
                     .engine
-                    .set_output_device(device_id)
+                    .set_output_device(device_id, Some(request_id))
                     .map_err(|e| e.to_api_error());
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
             PlayerCommand::Next(reply) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let view = match self.queue.next_index() {
                     Some(index) => self.command_load_index(index, request_id),
                     None => Err(ApiError::not_found("queue empty or at boundary")),
@@ -750,7 +1124,7 @@ impl PlayerLoopState {
             }
             PlayerCommand::Previous(reply) => {
                 let request_id = self.next_request_id();
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let view = match self.queue.previous_index() {
                     Some(index) => self.command_load_index(index, request_id),
                     None => Err(ApiError::not_found("queue empty or at boundary")),
@@ -772,7 +1146,7 @@ impl PlayerLoopState {
                 autoplay,
                 reply,
             } => {
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 let view = self.handle_set_queue(track_ids, context, start_index, autoplay);
                 let _ = reply.send(view);
             }
@@ -808,7 +1182,7 @@ impl PlayerLoopState {
                     paths.push(path);
                 }
                 Err(error) => {
-                    self.drain_engine_events(None);
+                    self.drain_engine_events();
                     return Err(error);
                 }
             }
@@ -826,6 +1200,7 @@ impl PlayerLoopState {
                 0,
                 autoplay,
                 Some(track_id),
+                Some(request_id),
             )
             .map_err(|e| e.to_api_error());
         let snap = self.complete_engine_command(request_id, result);
@@ -885,7 +1260,7 @@ impl PlayerLoopState {
         let (_, file_path) = match self.resolve_track(&track_id) {
             Ok(value) => value,
             Err(error) => {
-                self.drain_engine_events(None);
+                self.drain_engine_events();
                 return Err(error);
             }
         };
@@ -897,6 +1272,7 @@ impl PlayerLoopState {
                 0,
                 true,
                 Some(track_id),
+                Some(request_id),
             )
             .map_err(|e| e.to_api_error());
         let snap = self.complete_engine_command(request_id, result);
@@ -925,9 +1301,20 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyrion_audio::AudioEventMeta;
     use lyrion_core::{
         OutputDevice, PlaybackStatus, RootScanOutcome, ScanRootStatus, ScanTrackAction,
         ScannedTrack, TrackAvailability,
@@ -1010,13 +1397,27 @@ mod tests {
             })
         }
 
-        fn mutate<F: FnOnce(&mut PlaybackStateSnapshot)>(&self, apply: F) -> PlaybackStateSnapshot {
+        fn mutate<F: FnOnce(&mut PlaybackStateSnapshot)>(
+            &self,
+            request_id: Option<u64>,
+            apply: F,
+        ) -> PlaybackStateSnapshot {
             let mut guard = self.state.lock().unwrap();
             apply(&mut guard);
             guard.revision = guard.revision.wrapping_add(1);
+            guard.request_id = request_id;
+            guard.error_revision = None;
             let snapshot = guard.clone();
             drop(guard);
-            let _ = self.events.send(AudioEvent::StateChanged(snapshot.clone()));
+            let meta = AudioEventMeta {
+                epoch: snapshot.epoch,
+                revision: snapshot.revision,
+                request_id: snapshot.request_id,
+            };
+            let _ = self.events.send(AudioEvent {
+                meta,
+                kind: AudioEventKind::StateChanged(snapshot.clone()),
+            });
             snapshot
         }
 
@@ -1036,9 +1437,10 @@ mod tests {
             start_ms: u64,
             autoplay: bool,
             track_id: Option<String>,
+            request_id: Option<u64>,
         ) -> Result<(), AudioError> {
             self.load_count.fetch_add(1, Ordering::Relaxed);
-            self.mutate(|snap| {
+            self.mutate(request_id, |snap| {
                 snap.epoch += 1;
                 snap.track_id = track_id;
                 snap.position_ms = start_ms;
@@ -1054,60 +1456,64 @@ mod tests {
             Ok(())
         }
 
-        fn play(&self) -> Result<(), AudioError> {
+        fn play(&self, request_id: Option<u64>) -> Result<(), AudioError> {
             if let Some(gate) = &self.play_gate {
                 gate.wait();
             }
-            self.mutate(|snap| {
+            self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Playing;
             });
             Ok(())
         }
 
-        fn pause(&self) -> Result<(), AudioError> {
-            self.mutate(|snap| {
+        fn pause(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Paused;
             });
             Ok(())
         }
 
-        fn stop(&self) -> Result<(), AudioError> {
-            self.mutate(|snap| {
+        fn stop(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Stopped;
                 snap.position_ms = 0;
             });
             Ok(())
         }
 
-        fn seek(&self, position_ms: u64) -> Result<(), AudioError> {
-            self.mutate(|snap| {
+        fn seek(&self, position_ms: u64, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutate(request_id, |snap| {
                 snap.epoch += 1;
                 snap.position_ms = position_ms;
             });
             Ok(())
         }
 
-        fn set_volume(&self, volume: f32) -> Result<(), AudioError> {
+        fn set_volume(&self, volume: f32, request_id: Option<u64>) -> Result<(), AudioError> {
             if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
                 return Err(AudioError::invalid_argument(
                     "volume must be a finite number in [0.0, 1.0]",
                 ));
             }
-            self.mutate(|snap| {
+            self.mutate(request_id, |snap| {
                 snap.volume = f64::from(volume);
             });
             Ok(())
         }
 
-        fn set_muted(&self, muted: bool) -> Result<(), AudioError> {
-            self.mutate(|snap| {
+        fn set_muted(&self, muted: bool, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutate(request_id, |snap| {
                 snap.muted = muted;
             });
             Ok(())
         }
 
-        fn set_output_device(&self, device_id: Option<String>) -> Result<(), AudioError> {
-            self.mutate(|snap| {
+        fn set_output_device(
+            &self,
+            device_id: Option<String>,
+            request_id: Option<u64>,
+        ) -> Result<(), AudioError> {
+            self.mutate(request_id, |snap| {
                 snap.output_device = device_id.map(|id| OutputDevice {
                     id: Some(id),
                     name: "Test Device".into(),
@@ -1358,11 +1764,11 @@ mod tests {
             .handle
             .set_queue(&ids(&["a", "b"]), None, Some(0), true)
             .unwrap();
-        assert_eq!(first.playback.request_id, 1);
+        assert_eq!(first.playback.request_id, Some(1));
         assert_eq!(first.playback.epoch, 1);
 
         let second = rig.handle.load("b", 0, true).unwrap();
-        assert_eq!(second.request_id, 2);
+        assert_eq!(second.request_id, Some(2));
         assert_eq!(second.epoch, 2);
 
         let states = rig.sink.events_named("player:state");
@@ -1386,41 +1792,68 @@ mod tests {
         stale.revision = 99;
         stale.track_id = Some("a".into());
         stale.status = PlaybackStatus::Playing;
-        rig.engine.push_event(AudioEvent::StateChanged(stale));
-        rig.engine.push_event(AudioEvent::PositionTick {
-            position_ms: 111,
-            at_unix_ms: 5,
-            epoch: 1,
+        stale.request_id = Some(1);
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 1,
+                revision: 99,
+                request_id: Some(1),
+            },
+            kind: AudioEventKind::StateChanged(stale),
         });
-        rig.engine.push_event(AudioEvent::PositionTick {
-            position_ms: 222,
-            at_unix_ms: 6,
-            epoch: 2,
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 1,
+                revision: 99,
+                request_id: None,
+            },
+            kind: AudioEventKind::PositionTick {
+                position_ms: 111,
+                at_unix_ms: 5,
+                track_id: Some("a".into()),
+                duration_ms: Some(1000),
+            },
+        });
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 2,
+                revision: 99,
+                request_id: None,
+            },
+            kind: AudioEventKind::PositionTick {
+                position_ms: 222,
+                at_unix_ms: 6,
+                track_id: Some("b".into()),
+                duration_ms: Some(1000),
+            },
         });
         // Wake the loop and drain queued engine events deterministically.
         rig.handle.get_state().unwrap();
 
         let states = rig.sink.events_named("player:state");
-        let stale_state = states
-            .iter()
-            .find(|p| p["epoch"] == 1 && p["revision"] == 99)
-            .expect("stale state event emitted");
-        assert_eq!(
-            stale_state["requestId"], 1,
-            "stale state must not be relabeled"
+        // State dedup: a stale state from epoch 1 (older than the current
+        // authoritative epoch 2) is never forwarded, so it cannot be relabeled
+        // with a later command's request id.
+        assert!(
+            states
+                .iter()
+                .all(|p| !(p["epoch"] == 1 && p["revision"] == 99)),
+            "stale epoch state must be deduped, not forwarded"
         );
 
         let progress = rig.sink.events_named("player:progress");
+        // Late ticks keep their own provenance and are never relabeled with a
+        // later command's request id (PositionTick request_id stays null).
         let stale_tick = progress
             .iter()
             .find(|p| p["epoch"] == 1 && p["positionMs"] == 111)
             .expect("stale tick emitted");
-        assert_eq!(stale_tick["requestId"], 1);
+        assert_eq!(stale_tick["requestId"], serde_json::Value::Null);
         let current_tick = progress
             .iter()
             .find(|p| p["epoch"] == 2 && p["positionMs"] == 222)
             .expect("current tick emitted");
-        assert_eq!(current_tick["requestId"], 2);
+        assert_eq!(current_tick["requestId"], serde_json::Value::Null);
 
         rig.shutdown();
     }
@@ -1432,16 +1865,16 @@ mod tests {
             .handle
             .set_queue(&ids(&["a"]), None, Some(0), true)
             .unwrap();
-        assert_eq!(loaded.playback.request_id, 1);
+        assert_eq!(loaded.playback.request_id, Some(1));
         assert_eq!(loaded.playback.epoch, 1);
 
         let seek1 = rig.handle.seek(100).unwrap();
-        assert_eq!(seek1.request_id, 2);
+        assert_eq!(seek1.request_id, Some(2));
         assert_eq!(seek1.epoch, 2);
         assert_eq!(seek1.position_ms, 100);
 
         let seek2 = rig.handle.seek(250).unwrap();
-        assert_eq!(seek2.request_id, 3);
+        assert_eq!(seek2.request_id, Some(3));
         assert_eq!(seek2.epoch, 3);
         assert_eq!(seek2.position_ms, 250);
 
@@ -1458,15 +1891,31 @@ mod tests {
         assert_eq!(find(3), 3);
 
         // Late events from epoch 2 stay attributed to request 2.
-        rig.engine.push_event(AudioEvent::PositionTick {
-            position_ms: 150,
-            at_unix_ms: 7,
-            epoch: 2,
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 2,
+                revision: 99,
+                request_id: None,
+            },
+            kind: AudioEventKind::PositionTick {
+                position_ms: 150,
+                at_unix_ms: 7,
+                track_id: Some("a".into()),
+                duration_ms: Some(1000),
+            },
         });
-        rig.engine.push_event(AudioEvent::PositionTick {
-            position_ms: 300,
-            at_unix_ms: 8,
-            epoch: 3,
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 3,
+                revision: 99,
+                request_id: None,
+            },
+            kind: AudioEventKind::PositionTick {
+                position_ms: 300,
+                at_unix_ms: 8,
+                track_id: Some("a".into()),
+                duration_ms: Some(1000),
+            },
         });
         rig.handle.get_queue().unwrap();
         let progress = rig.sink.events_named("player:progress");
@@ -1474,12 +1923,14 @@ mod tests {
             .iter()
             .find(|p| p["positionMs"] == 150)
             .expect("old tick emitted");
-        assert_eq!(old_tick["requestId"], 2);
+        assert_eq!(old_tick["requestId"], serde_json::Value::Null);
+        assert_eq!(old_tick["epoch"], 2);
         let new_tick = progress
             .iter()
             .find(|p| p["positionMs"] == 300)
             .expect("new tick emitted");
-        assert_eq!(new_tick["requestId"], 3);
+        assert_eq!(new_tick["requestId"], serde_json::Value::Null);
+        assert_eq!(new_tick["epoch"], 3);
 
         rig.shutdown();
     }
@@ -1492,15 +1943,15 @@ mod tests {
             .set_queue(&ids(&["a"]), None, Some(0), false)
             .unwrap();
         assert_eq!(loaded.playback.status, PlaybackStatus::Ready);
-        assert_eq!(loaded.playback.request_id, 1);
+        assert_eq!(loaded.playback.request_id, Some(1));
 
         let played = rig.handle.play().unwrap();
         assert_eq!(played.status, PlaybackStatus::Playing);
-        assert_eq!(played.request_id, 2);
+        assert_eq!(played.request_id, Some(2));
 
         let paused = rig.handle.pause().unwrap();
         assert_eq!(paused.status, PlaybackStatus::Paused);
-        assert_eq!(paused.request_id, 3);
+        assert_eq!(paused.request_id, Some(3));
 
         let states = rig.sink.events_named("player:state");
         let statuses_and_rids = states
@@ -1645,9 +2096,15 @@ mod tests {
             .set_queue(&ids(&["a", "b"]), None, Some(0), true)
             .unwrap();
 
-        rig.engine.push_event(AudioEvent::TrackEnded {
-            track_id: Some("a".into()),
-            epoch: 1,
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: 1,
+                revision: 1,
+                request_id: Some(1),
+            },
+            kind: AudioEventKind::TrackEnded {
+                track_id: Some("a".into()),
+            },
         });
         // Wake loop/drain; auto-advance loads "b" synchronously.
         assert!(

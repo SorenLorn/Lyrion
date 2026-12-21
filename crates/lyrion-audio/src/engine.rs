@@ -18,14 +18,14 @@
 //! no Opus (`symphonia-opus` is not a dependency; O-31 remains BLOCK-M2).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, SendTimeoutError, Sender};
 use lyrion_core::{ApiError, ApiErrorCode, OutputDevice, PlaybackStateSnapshot, PlaybackStatus};
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::decoder::{
     preflight_seek, DecodeJob, DecoderContext, DecoderEvent, DecoderHandle, JoinOutcome,
@@ -45,6 +45,17 @@ pub const DEFAULT_RECOVERY_BACKOFF_MS: u64 = 400;
 pub const CALLBACK_ACK_TIMEOUT: Duration = Duration::from_millis(50);
 /// Position tick interval (the Host throttles `player:progress` to 1 Hz).
 pub const TICK_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Maximum time `send_command` waits for space in the bounded command channel.
+pub const COMMAND_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+/// Maximum time `send_command` waits for the control thread acknowledgement.
+/// A timeout does not cancel the command: it may still execute later.
+pub const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait used when a critical event cannot be queued because the event
+/// channel is full. Delivery is still best-effort; snapshots remain authoritative.
+pub const EVENT_CRITICAL_SEND_TIMEOUT: Duration = Duration::from_millis(150);
+/// Maximum time `AudioEngine::shutdown` waits for the control thread's done
+/// signal before detaching (never joins without a bound).
+pub const AUDIO_CONTROL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// Control loop wake-up interval when no command is pending.
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EVENT_CHANNEL_CAPACITY: usize = 512;
@@ -89,19 +100,38 @@ pub enum AudioCommand {
     Shutdown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEventMeta {
+    pub epoch: u64,
+    /// Latest published state snapshot revision at event emission time.
+    pub revision: u64,
+    /// Request id only when the event has a traceable originating command;
+    /// periodic/system/unattributable events carry `None` (never a 0 sentinel).
+    pub request_id: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
-pub enum AudioEvent {
+pub struct AudioEvent {
+    pub meta: AudioEventMeta,
+    pub kind: AudioEventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioEventKind {
     StateChanged(PlaybackStateSnapshot),
     PositionTick {
         position_ms: u64,
         at_unix_ms: i64,
-        epoch: u64,
+        track_id: Option<String>,
+        duration_ms: Option<u64>,
     },
     TrackEnded {
         track_id: Option<String>,
-        epoch: u64,
     },
-    Error(AudioError),
+    Error {
+        error: AudioError,
+        track_id: Option<String>,
+    },
     DeviceChanged {
         device_id: Option<String>,
         name: String,
@@ -151,12 +181,16 @@ pub struct AudioDiagnostics {
     pub output_sample_rate: Option<u32>,
     pub output_channels: Option<u16>,
     pub output_sample_format: Option<String>,
+    pub critical_events_dropped: u64,
+    pub lossy_events_dropped: u64,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct SharedDiagnostics {
     output: RwLock<Option<OutputInfo>>,
     detached_decoders: AtomicU64,
+    critical_events_dropped: AtomicU64,
+    lossy_events_dropped: AtomicU64,
 }
 
 impl SharedDiagnostics {
@@ -177,6 +211,7 @@ impl SharedDiagnostics {
 
 struct EngineMessage {
     command: AudioCommand,
+    request_id: Option<u64>,
     reply: Sender<Result<(), AudioError>>,
 }
 
@@ -192,15 +227,37 @@ pub struct AudioEngineHandle {
 }
 
 impl AudioEngineHandle {
-    fn send(&self, command: AudioCommand) -> Result<(), AudioError> {
+    /// Send a command with an optional originating request id.
+    ///
+    /// The command channel enqueue is bounded by `COMMAND_SEND_TIMEOUT`; the
+    /// acknowledgement wait is bounded by `COMMAND_ACK_TIMEOUT`. An ack timeout
+    /// does not cancel the command: it may still execute later.
+    pub fn send_command(
+        &self,
+        command: AudioCommand,
+        request_id: Option<u64>,
+    ) -> Result<(), AudioError> {
         let (reply_tx, reply_rx) = bounded::<Result<(), AudioError>>(1);
-        self.cmd_tx
-            .send(EngineMessage {
+        match self.cmd_tx.send_timeout(
+            EngineMessage {
                 command,
+                request_id,
                 reply: reply_tx,
-            })
-            .map_err(|_| AudioError::internal("audio control thread is not running"))?;
-        match reply_rx.recv_timeout(Duration::from_secs(5)) {
+            },
+            COMMAND_SEND_TIMEOUT,
+        ) {
+            Ok(()) => {}
+            Err(SendTimeoutError::Timeout(_)) => {
+                return Err(AudioError::new(
+                    ApiErrorCode::AudioInternal,
+                    "audio command channel is full",
+                ));
+            }
+            Err(SendTimeoutError::Disconnected(_)) => {
+                return Err(AudioError::internal("audio control thread is not running"));
+            }
+        }
+        match reply_rx.recv_timeout(COMMAND_ACK_TIMEOUT) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(AudioError::new(
                 ApiErrorCode::AudioInternal,
@@ -211,6 +268,19 @@ impl AudioEngineHandle {
                 "audio control thread ended before acknowledging command",
             )),
         }
+    }
+
+    fn send(&self, command: AudioCommand) -> Result<(), AudioError> {
+        self.send_command(command, None)
+    }
+
+    fn try_nudge_shutdown(&self) {
+        let (reply_tx, _reply_rx) = bounded::<Result<(), AudioError>>(1);
+        let _ = self.cmd_tx.try_send(EngineMessage {
+            command: AudioCommand::Shutdown,
+            request_id: None,
+            reply: reply_tx,
+        });
     }
 
     /// Load a local track. Probe/decode/prebuffer progress is reported
@@ -299,17 +369,32 @@ impl AudioEngineHandle {
             output_sample_rate: output.as_ref().map(|o| o.sample_rate),
             output_channels: output.as_ref().map(|o| o.channels),
             output_sample_format: output.as_ref().map(|o| o.sample_format.clone()),
+            critical_events_dropped: self
+                .diagnostics
+                .critical_events_dropped
+                .load(Ordering::Relaxed),
+            lossy_events_dropped: self
+                .diagnostics
+                .lossy_events_dropped
+                .load(Ordering::Relaxed),
         }
     }
 }
 
-/// Owns the control thread and the event receiver. Dropping the engine sends
-/// `Shutdown` and waits for the control thread to release all resources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoopExit {
+    Done,
+    Panicked(String),
+}
+
+/// Owns the control thread and the event receiver. Dropping the engine signals
+/// the control thread to stop and waits (bounded) for its done signal.
 pub struct AudioEngine {
     handle: AudioEngineHandle,
     events: Receiver<AudioEvent>,
-    control_done: Receiver<()>,
+    control_done: Receiver<LoopExit>,
     control_join: Option<JoinHandle<()>>,
+    shutdown_requested: Arc<AtomicBool>,
 }
 
 impl AudioEngine {
@@ -338,7 +423,8 @@ impl AudioEngine {
         let (cmd_tx, cmd_rx) = bounded::<EngineMessage>(COMMAND_CHANNEL_CAPACITY);
         let (event_tx, events) = bounded::<AudioEvent>(options.event_capacity.max(16));
         let (decoder_tx, decoder_rx) = bounded::<DecoderEvent>(DECODER_EVENT_CAPACITY);
-        let (done_tx, control_done) = bounded::<()>(1);
+        let (done_tx, control_done) = bounded::<LoopExit>(1);
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
 
         let state = ControlState {
             shared: Arc::clone(&shared),
@@ -349,7 +435,9 @@ impl AudioEngine {
             device_selector: options.output_device_id.clone(),
             event_tx,
             decoder_event_tx: decoder_tx,
-            events_dropped: 0,
+            critical_events_dropped: 0,
+            lossy_events_dropped: 0,
+            shutdown_requested: Arc::clone(&shutdown_requested),
             status: PlaybackStatus::Idle,
             buffering: false,
             track_id: None,
@@ -358,6 +446,11 @@ impl AudioEngine {
             epoch: 0,
             revision: 0,
             error: None,
+            error_revision: None,
+            active_request_id: None,
+            epoch_origin_request_id: None,
+            epoch_intent_overridden: false,
+            last_command_id: None,
             backend: None,
             output_info: None,
             decoder: None,
@@ -381,9 +474,22 @@ impl AudioEngine {
         let join = thread::Builder::new()
             .name("lyrion-audio-control".to_string())
             .spawn(move || {
-                let mut state = state;
-                state.run(cmd_rx, decoder_rx);
-                let _ = done_tx.try_send(());
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut state = state;
+                    state.run(cmd_rx, decoder_rx);
+                    // `done` means business resources are released: drop the
+                    // whole control state explicitly before signalling.
+                    drop(state);
+                }));
+                let exit = match outcome {
+                    Ok(()) => LoopExit::Done,
+                    Err(payload) => {
+                        let msg = panic_message(payload);
+                        error!(panic = %msg, "audio control thread panicked");
+                        LoopExit::Panicked(msg)
+                    }
+                };
+                let _ = done_tx.try_send(exit);
             })
             .map_err(|e| {
                 AudioError::internal(format!("failed to spawn audio control thread: {e}"))
@@ -400,6 +506,7 @@ impl AudioEngine {
             events,
             control_done,
             control_join: Some(join),
+            shutdown_requested,
         })
     }
 
@@ -415,7 +522,8 @@ impl AudioEngine {
     }
 
     /// Stop playback, cancel the decoder, release the output stream/device
-    /// and join the control thread (bounded wait; detaches on timeout).
+    /// and wait (bounded) for the control thread's done signal. The thread's
+    /// JoinHandle is always dropped, never joined without a bound.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
@@ -424,21 +532,28 @@ impl AudioEngine {
         if self.control_join.is_none() {
             return;
         }
-        let _ = self.handle.send(AudioCommand::Shutdown);
-        match self.control_done.recv_timeout(Duration::from_millis(1_500)) {
-            Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                if let Some(join) = self.control_join.take() {
-                    if join.join().is_err() {
-                        warn!("audio control thread panicked during shutdown");
-                    }
-                }
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.handle.try_nudge_shutdown();
+        match self
+            .control_done
+            .recv_timeout(AUDIO_CONTROL_SHUTDOWN_TIMEOUT)
+        {
+            Ok(LoopExit::Done) => {}
+            Ok(LoopExit::Panicked(msg)) => {
+                error!(panic = %msg, "audio control thread panicked during shutdown");
             }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                // Detach rather than hang application exit.
-                let _ = self.control_join.take();
-                warn!("audio control thread did not exit within 1500 ms; detached");
+            Err(RecvTimeoutError::Timeout) => {
+                warn!(
+                    timeout_ms = AUDIO_CONTROL_SHUTDOWN_TIMEOUT.as_millis() as u64,
+                    "audio control thread did not finish within timeout; detaching"
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                warn!("audio control thread done channel disconnected");
             }
         }
+        // Policy: drop the JoinHandle on every path (never call join()).
+        let _ = self.control_join.take();
     }
 }
 
@@ -453,6 +568,16 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 fn initial_snapshot(volume: f32, muted: bool) -> PlaybackStateSnapshot {
@@ -486,7 +611,9 @@ struct ControlState {
 
     event_tx: Sender<AudioEvent>,
     decoder_event_tx: Sender<DecoderEvent>,
-    events_dropped: u64,
+    critical_events_dropped: u64,
+    lossy_events_dropped: u64,
+    shutdown_requested: Arc<AtomicBool>,
 
     status: PlaybackStatus,
     buffering: bool,
@@ -496,6 +623,17 @@ struct ControlState {
     epoch: u64,
     revision: u64,
     error: Option<ApiError>,
+    error_revision: Option<u64>,
+
+    /// Request id of the command currently executing on the control thread.
+    active_request_id: Option<u64>,
+    /// Request id of the command that created the current decoder epoch.
+    epoch_origin_request_id: Option<u64>,
+    /// Set when a command with a different request id overrides the deferred
+    /// intent of a Loading/Seeking epoch.
+    epoch_intent_overridden: bool,
+    /// Diagnostic only: never used to attribute events.
+    last_command_id: Option<u64>,
 
     backend: Option<Box<dyn OutputBackend>>,
     output_info: Option<OutputInfo>,
@@ -522,6 +660,9 @@ struct ControlState {
 impl ControlState {
     fn run(&mut self, cmd_rx: Receiver<EngineMessage>, decoder_rx: Receiver<DecoderEvent>) {
         loop {
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
             self.retire_consumers();
             self.poll_stream_errors();
             while let Ok(event) = decoder_rx.try_recv() {
@@ -535,10 +676,18 @@ impl ControlState {
 
             match cmd_rx.recv_timeout(CONTROL_POLL_INTERVAL) {
                 Ok(message) => {
-                    let shutdown = matches!(message.command, AudioCommand::Shutdown);
+                    let is_shutdown = matches!(message.command, AudioCommand::Shutdown);
+                    if !is_shutdown && self.shutdown_requested.load(Ordering::Acquire) {
+                        // Do not consume command backlog after shutdown.
+                        break;
+                    }
+                    self.active_request_id = message.request_id;
+                    self.last_command_id = message.request_id;
                     let result = self.handle_command(message.command);
+                    self.active_request_id = None;
+                    debug!(request_id = ?self.last_command_id, "audio command handled");
                     let _ = message.reply.try_send(result);
-                    if shutdown {
+                    if is_shutdown || self.shutdown_requested.load(Ordering::Acquire) {
                         break;
                     }
                 }
@@ -557,9 +706,46 @@ impl ControlState {
         self.retire_consumers();
     }
 
-    fn emit(&mut self, event: AudioEvent) {
+    fn emit_critical(&mut self, event: AudioEvent) {
+        match self
+            .event_tx
+            .send_timeout(event, EVENT_CRITICAL_SEND_TIMEOUT)
+        {
+            Ok(()) => {}
+            Err(SendTimeoutError::Timeout(_)) => {
+                self.critical_events_dropped = self.critical_events_dropped.saturating_add(1);
+                self.diagnostics
+                    .critical_events_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    timeout_ms = EVENT_CRITICAL_SEND_TIMEOUT.as_millis() as u64,
+                    "audio event channel full; dropped critical event"
+                );
+            }
+            Err(SendTimeoutError::Disconnected(_)) => {
+                self.critical_events_dropped = self.critical_events_dropped.saturating_add(1);
+                self.diagnostics
+                    .critical_events_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!("audio event receiver disconnected; dropped critical event");
+            }
+        }
+    }
+
+    fn emit_lossy(&mut self, event: AudioEvent) {
         if self.event_tx.try_send(event).is_err() {
-            self.events_dropped = self.events_dropped.saturating_add(1);
+            self.lossy_events_dropped = self.lossy_events_dropped.saturating_add(1);
+            self.diagnostics
+                .lossy_events_dropped
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn event_meta(&self, request_id: Option<u64>) -> AudioEventMeta {
+        AudioEventMeta {
+            epoch: self.epoch,
+            revision: self.revision,
+            request_id,
         }
     }
 
@@ -571,7 +757,16 @@ impl ControlState {
     }
 
     fn publish_state(&mut self) {
+        self.publish_state_attributed(self.active_request_id);
+    }
+
+    fn publish_state_attributed(&mut self, request_id: Option<u64>) {
         self.revision = self.revision.saturating_add(1);
+        // A newly set error is published with the revision produced right now;
+        // an unchanged error keeps the revision from its original publication.
+        if self.error.is_some() && self.error_revision.is_none() {
+            self.error_revision = Some(self.revision);
+        }
         let position_ms = match self.status {
             PlaybackStatus::Idle => 0,
             PlaybackStatus::Ended => self
@@ -587,8 +782,9 @@ impl ControlState {
             at_unix_ms: now_ms(),
             duration_ms: self.duration_ms,
             epoch: self.epoch,
-            request_id: 0,
+            request_id,
             revision: self.revision,
+            error_revision: self.error_revision,
             volume: f64::from(self.shared.volume()),
             muted: self.shared.muted.load(Ordering::Relaxed),
             output_device: self.output_info.as_ref().map(|info| OutputDevice {
@@ -598,7 +794,27 @@ impl ControlState {
             error: self.error.clone(),
         };
         write_snapshot(&self.snapshot, snapshot.clone());
-        self.emit(AudioEvent::StateChanged(snapshot));
+        let meta = AudioEventMeta {
+            epoch: snapshot.epoch,
+            revision: snapshot.revision,
+            request_id: snapshot.request_id,
+        };
+        self.emit_critical(AudioEvent {
+            meta,
+            kind: AudioEventKind::StateChanged(snapshot),
+        });
+    }
+
+    fn set_error(&mut self, error: ApiError) {
+        self.error = Some(error);
+        // Clearing the revision makes the next publish assign a fresh revision,
+        // even when the error value is identical to the previous occurrence.
+        self.error_revision = None;
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.error_revision = None;
     }
 
     fn next_epoch(&mut self) -> u64 {
@@ -608,6 +824,8 @@ impl ControlState {
             .store(self.epoch, Ordering::Release);
         self.shared.output_enabled.store(0, Ordering::Release);
         self.seek_ack_deadline = None;
+        self.epoch_origin_request_id = None;
+        self.epoch_intent_overridden = false;
         self.epoch
     }
 
@@ -690,9 +908,13 @@ impl ControlState {
         self.diagnostics.set_output(Some(info.clone()));
         self.output_info = Some(info.clone());
         self.backend = Some(backend);
-        self.emit(AudioEvent::DeviceChanged {
-            device_id: info.device_id.clone(),
-            name: info.device_name.clone(),
+        let meta = self.event_meta(self.active_request_id);
+        self.emit_critical(AudioEvent {
+            meta,
+            kind: AudioEventKind::DeviceChanged {
+                device_id: info.device_id.clone(),
+                name: info.device_name.clone(),
+            },
         });
         Ok(())
     }
@@ -731,6 +953,11 @@ impl ControlState {
         target: ResumeTarget,
     ) -> Result<(), AudioError> {
         let epoch = self.next_epoch();
+        // This command owns the epoch it just started; later async events
+        // (Prepared/Failed/EOF) trace back to it unless another command with a
+        // different request id overrides the deferred intent.
+        self.epoch_origin_request_id = self.active_request_id;
+        self.epoch_intent_overridden = false;
         let ring = create_stereo_ring(out_rate);
         self.publish_consumer(epoch, ring.consumer)?;
         let frames_pushed = Arc::new(AtomicU64::new(0));
@@ -831,7 +1058,7 @@ impl ControlState {
         self.source_path = Some(path.clone());
         self.duration_ms = None;
         self.buffering = false;
-        self.error = None;
+        self.clear_error();
         self.recovery_attempts = 0;
         self.last_intent = Some(target);
         self.shared
@@ -903,8 +1130,13 @@ impl ControlState {
             }
             PlaybackStatus::Loading | PlaybackStatus::Seeking => {
                 // Deferred intent until Prepared.
+                let changed = self.target != ResumeTarget::Playing
+                    || self.last_intent != Some(ResumeTarget::Playing);
                 self.target = ResumeTarget::Playing;
                 self.last_intent = Some(ResumeTarget::Playing);
+                if changed && self.active_request_id != self.epoch_origin_request_id {
+                    self.epoch_intent_overridden = true;
+                }
                 Ok(())
             }
             other => {
@@ -931,6 +1163,9 @@ impl ControlState {
                 if self.target == ResumeTarget::Playing {
                     self.target = ResumeTarget::Paused;
                     self.last_intent = Some(ResumeTarget::Paused);
+                    if self.active_request_id != self.epoch_origin_request_id {
+                        self.epoch_intent_overridden = true;
+                    }
                 }
             }
             _ => {
@@ -949,7 +1184,7 @@ impl ControlState {
         self.shared.output_enabled.store(0, Ordering::Release);
         self.close_backend();
         self.buffering = false;
-        self.error = None;
+        self.clear_error();
         self.underrun_since = None;
         self.seek_previous_position_ms = None;
         self.target = ResumeTarget::Paused;
@@ -1003,9 +1238,10 @@ impl ControlState {
         // output or state (AUDIO_SEEK_UNSUPPORTED contract).
         if let Err(error) = preflight_seek(&path, target) {
             if error.code == ApiErrorCode::AudioSeekUnsupported {
-                self.error = Some(error.to_api_error());
+                self.set_error(error.to_api_error());
+                // Synchronous command failure: the command reply is authoritative.
+                // Do not emit an async Error event; the snapshot carries the error.
                 self.publish_state();
-                self.emit(AudioEvent::Error(error.clone()));
                 return Err(error);
             }
             self.stop_decoder_join();
@@ -1031,7 +1267,7 @@ impl ControlState {
         }
 
         self.stop_decoder_join();
-        self.error = None;
+        self.clear_error();
         self.buffering = false;
         self.seek_previous_position_ms = Some(previous_position);
         self.target = plan;
@@ -1055,14 +1291,14 @@ impl ControlState {
             ));
         }
         self.shared.set_volume(volume);
-        self.error = None;
+        self.clear_error();
         self.publish_state();
         Ok(())
     }
 
     fn handle_set_muted(&mut self, muted: bool) -> Result<(), AudioError> {
         self.shared.set_muted(muted);
-        self.error = None;
+        self.clear_error();
         self.publish_state();
         Ok(())
     }
@@ -1123,7 +1359,7 @@ impl ControlState {
             self.enter_error(error.clone(), Some(position));
             return Err(error);
         }
-        self.error = None;
+        self.clear_error();
         self.status = PlaybackStatus::Loading;
         self.buffering = false;
         self.last_intent = Some(plan);
@@ -1136,6 +1372,20 @@ impl ControlState {
     }
 
     fn enter_error(&mut self, error: AudioError, position_ms: Option<u64>) {
+        let attribution = self.active_request_id;
+        // Synchronous command failures return Err to the caller and do not
+        // emit an Error event. Async control-loop failures do emit one.
+        let emit_error_event = self.active_request_id.is_none();
+        self.enter_error_attributed(error, position_ms, attribution, emit_error_event)
+    }
+
+    fn enter_error_attributed(
+        &mut self,
+        error: AudioError,
+        position_ms: Option<u64>,
+        attribution: Option<u64>,
+        emit_error_event: bool,
+    ) {
         if self.last_intent.is_none() {
             self.last_intent = Some(match self.status {
                 PlaybackStatus::Playing => ResumeTarget::Playing,
@@ -1153,9 +1403,16 @@ impl ControlState {
         }
         self.status = PlaybackStatus::Error;
         self.buffering = false;
-        self.error = Some(error.to_api_error());
-        self.publish_state();
-        self.emit(AudioEvent::Error(error));
+        self.set_error(error.to_api_error());
+        self.publish_state_attributed(attribution);
+        if emit_error_event {
+            let meta = self.event_meta(attribution);
+            let track_id = self.track_id.clone();
+            self.emit_critical(AudioEvent {
+                meta,
+                kind: AudioEventKind::Error { error, track_id },
+            });
+        }
     }
 
     fn on_decoder_event(&mut self, event: DecoderEvent) {
@@ -1190,7 +1447,7 @@ impl ControlState {
         self.shared.clock.freeze_at(self.epoch_base_position_ms);
         self.epoch_render_baseline = self.shared.clock.frames_rendered();
         self.recovery_attempts = 0;
-        self.error = None;
+        self.clear_error();
         self.buffering = false;
         self.seek_previous_position_ms = None;
         self.seek_ack_deadline = None;
@@ -1213,7 +1470,12 @@ impl ControlState {
             }
         }
         self.last_intent = Some(self.target);
-        self.publish_state();
+        let attribution = if self.epoch_intent_overridden {
+            None
+        } else {
+            self.epoch_origin_request_id
+        };
+        self.publish_state_attributed(attribution);
     }
 
     fn on_decoder_eof(&mut self, epoch: u64) {
@@ -1249,6 +1511,10 @@ impl ControlState {
             PlaybackStatus::Loading | PlaybackStatus::Seeking => self.target,
             _ => ResumeTarget::Paused,
         };
+        // Capture the origin before `next_epoch` resets it so the Error event
+        // and the Error state snapshot still trace to the failed epoch's
+        // command, while `meta.epoch` is the bumped epoch.
+        let failed_origin = self.epoch_origin_request_id;
         self.stop_decoder_join();
         self.next_epoch();
         self.last_intent = Some(plan);
@@ -1257,7 +1523,7 @@ impl ControlState {
             // pre-seek position per contract.
             self.shared.clock.freeze_at(fallback_position);
         }
-        self.enter_error(error, Some(fallback_position));
+        self.enter_error_attributed(error, Some(fallback_position), failed_origin, true);
     }
 
     fn poll_stream_errors(&mut self) {
@@ -1278,7 +1544,14 @@ impl ControlState {
 
     fn handle_stream_fault(&mut self, error: AudioError) {
         if matches!(self.status, PlaybackStatus::Idle | PlaybackStatus::Stopped) {
-            self.emit(AudioEvent::Error(error));
+            self.set_error(error.to_api_error());
+            self.publish_state_attributed(None);
+            let meta = self.event_meta(None);
+            let track_id = self.track_id.clone();
+            self.emit_critical(AudioEvent {
+                meta,
+                kind: AudioEventKind::Error { error, track_id },
+            });
             return;
         }
         let plan = match self.status {
@@ -1312,9 +1585,14 @@ impl ControlState {
         self.close_backend();
         self.status = PlaybackStatus::Error;
         self.buffering = false;
-        self.error = Some(error.to_api_error());
-        self.publish_state();
-        self.emit(AudioEvent::Error(error));
+        self.set_error(error.to_api_error());
+        self.publish_state_attributed(None);
+        let meta = self.event_meta(None);
+        let track_id = self.track_id.clone();
+        self.emit_critical(AudioEvent {
+            meta,
+            kind: AudioEventKind::Error { error, track_id },
+        });
 
         let backoff = self.options.recovery_backoff_ms;
         if backoff > 0 {
@@ -1341,7 +1619,7 @@ impl ControlState {
             );
             return;
         }
-        self.error = None;
+        self.clear_error();
         self.status = PlaybackStatus::Loading;
         self.buffering = false;
         if let Err(start_error) = self.start_decoder_epoch(path, position, out_rate, plan) {
@@ -1390,8 +1668,11 @@ impl ControlState {
             let delta = total - self.last_underrun_count;
             self.last_underrun_count = total;
             if self.status == PlaybackStatus::Playing && !self.buffering {
-                self.emit(AudioEvent::Underrun {
-                    count_delta: delta.min(u64::from(u32::MAX)) as u32,
+                self.emit_lossy(AudioEvent {
+                    meta: self.event_meta(None),
+                    kind: AudioEventKind::Underrun {
+                        count_delta: delta.min(u64::from(u32::MAX)) as u32,
+                    },
                 });
                 if self.underrun_since.is_none() {
                     self.underrun_since = Some(now);
@@ -1470,10 +1751,13 @@ impl ControlState {
         self.current_pushed = None;
         self.underrun_since = None;
         self.seek_previous_position_ms = None;
-        self.publish_state();
-        self.emit(AudioEvent::TrackEnded {
-            track_id: self.track_id.clone(),
-            epoch: self.epoch,
+        let attribution = self.epoch_origin_request_id;
+        self.publish_state_attributed(attribution);
+        let meta = self.event_meta(attribution);
+        let track_id = self.track_id.clone();
+        self.emit_critical(AudioEvent {
+            meta,
+            kind: AudioEventKind::TrackEnded { track_id },
         });
     }
 
@@ -1489,10 +1773,14 @@ impl ControlState {
         if due {
             self.last_tick = Some(Instant::now());
             let position_ms = self.shared.clock.position_ms();
-            self.emit(AudioEvent::PositionTick {
-                position_ms,
-                at_unix_ms: now_ms(),
-                epoch: self.epoch,
+            self.emit_lossy(AudioEvent {
+                meta: self.event_meta(None),
+                kind: AudioEventKind::PositionTick {
+                    position_ms,
+                    at_unix_ms: now_ms(),
+                    track_id: self.track_id.clone(),
+                    duration_ms: self.duration_ms,
+                },
             });
         }
     }

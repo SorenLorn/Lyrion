@@ -23,8 +23,9 @@ pub(crate) mod test_support;
 pub mod testing;
 
 pub use engine::{
-    AudioCommand, AudioDiagnostics, AudioEngine, AudioEngineHandle, AudioEvent, AudioSource,
-    EngineOptions,
+    AudioCommand, AudioDiagnostics, AudioEngine, AudioEngineHandle, AudioEvent, AudioEventKind,
+    AudioEventMeta, AudioSource, EngineOptions, AUDIO_CONTROL_SHUTDOWN_TIMEOUT,
+    COMMAND_ACK_TIMEOUT, COMMAND_SEND_TIMEOUT, EVENT_CRITICAL_SEND_TIMEOUT,
 };
 pub use error::AudioError;
 

@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lyrion_audio::{AudioEngine, AudioEvent, AudioSource, EngineOptions};
+use lyrion_audio::{AudioEngine, AudioEvent, AudioEventKind, AudioSource, EngineOptions};
 use lyrion_core::PlaybackStatus;
 
 #[derive(Default)]
@@ -249,35 +249,51 @@ fn cmd_list() -> ExitCode {
 }
 
 fn describe_event(event: &AudioEvent) -> String {
-    match event {
-        AudioEvent::StateChanged(s) => format!(
-            "EVENT state status={:?} pos_ms={} dur_ms={:?} epoch={} buffering={} err={:?}",
+    let meta = &event.meta;
+    match &event.kind {
+        AudioEventKind::StateChanged(s) => format!(
+            "EVENT state status={:?} pos_ms={} dur_ms={:?} epoch={} revision={} request_id={:?} buffering={} err={:?}",
             s.status,
             s.position_ms,
             s.duration_ms,
             s.epoch,
+            meta.revision,
+            meta.request_id,
             s.buffering,
             s.error.as_ref().map(|e| e.code)
         ),
-        AudioEvent::PositionTick {
+        AudioEventKind::PositionTick {
             position_ms,
             at_unix_ms,
-            epoch,
-        } => format!("EVENT tick pos_ms={position_ms} at_unix_ms={at_unix_ms} epoch={epoch}"),
-        AudioEvent::TrackEnded { track_id, epoch } => {
-            format!("EVENT track_ended track_id={track_id:?} epoch={epoch}")
-        }
-        AudioEvent::Error(err) => {
+            track_id,
+            duration_ms,
+        } => format!(
+            "EVENT tick pos_ms={position_ms} at_unix_ms={at_unix_ms} track_id={track_id:?} dur_ms={duration_ms:?} epoch={} revision={} request_id={:?}",
+            meta.epoch, meta.revision, meta.request_id
+        ),
+        AudioEventKind::TrackEnded { track_id } => {
             format!(
-                "EVENT error code={:?} retryable={} msg=\"{}\"",
-                err.code, err.retryable, err.message
+                "EVENT track_ended track_id={track_id:?} epoch={} revision={} request_id={:?}",
+                meta.epoch, meta.revision, meta.request_id
             )
         }
-        AudioEvent::DeviceChanged { device_id, name } => {
-            format!("EVENT device_changed id={device_id:?} name=\"{name}\"")
+        AudioEventKind::Error { error, track_id } => {
+            format!(
+                "EVENT error code={:?} retryable={} msg=\"{}\" track_id={track_id:?} epoch={} revision={} request_id={:?}",
+                error.code, error.retryable, error.message, meta.epoch, meta.revision, meta.request_id
+            )
         }
-        AudioEvent::Underrun { count_delta } => {
-            format!("EVENT underrun count_delta={count_delta}")
+        AudioEventKind::DeviceChanged { device_id, name } => {
+            format!(
+                "EVENT device_changed id={device_id:?} name=\"{name}\" epoch={} revision={} request_id={:?}",
+                meta.epoch, meta.revision, meta.request_id
+            )
+        }
+        AudioEventKind::Underrun { count_delta } => {
+            format!(
+                "EVENT underrun count_delta={count_delta} epoch={} revision={} request_id={:?}",
+                meta.epoch, meta.revision, meta.request_id
+            )
         }
     }
 }

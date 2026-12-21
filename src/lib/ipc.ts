@@ -213,6 +213,13 @@ export const ipc: IpcBridge = {
  * Freshness helper for `player:state` / `player:progress` payloads: an event
  * from an older epoch, or the same epoch with a smaller revision, must be
  * discarded by the UI state layer.
+ *
+ * This is strictly a *state context* freshness rule (per the M2-C.3 IPC
+ * contract §5.2): `player:state` accepts only strictly newer `(epoch,
+ * revision)`; `player:progress` rejects only older contexts and never
+ * drops ticks that share the current `(epoch, revision)`. Error/device/
+ * underrun events are not discarded by revision — see the category rules in
+ * the same contract. `requestId` is never used to order or discard events.
  */
 export function isStalePlaybackEvent(
   known: { epoch: number; revision?: number },

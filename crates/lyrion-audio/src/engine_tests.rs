@@ -1,15 +1,17 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::{OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
+use crossbeam_channel::{bounded, Receiver};
 use lyrion_core::{ApiErrorCode, PlaybackStatus};
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use super::*;
+use crate::decoder::DecoderEvent;
 use crate::ring::RingConsumer;
 use crate::stream::{
     CallbackState, OutputBackend, OutputInfo, StreamShared, ERR_DEVICE_NOT_AVAILABLE,
@@ -267,6 +269,124 @@ fn wait_pumping<F: FnMut() -> bool>(
     }
 }
 
+#[derive(Default)]
+struct OpenGate {
+    entered: AtomicBool,
+    proceed: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl OpenGate {
+    fn wait(&self) {
+        self.entered.store(true, Ordering::Release);
+        let mut guard = self.proceed.lock().unwrap();
+        while !*guard {
+            let (next, _) = self.cv.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+            guard = next;
+            if !*guard {
+                break;
+            }
+        }
+    }
+
+    fn release(&self) {
+        *self.proceed.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn factory_with_open_gate(factory: &Arc<FakeFactory>, gate: Arc<OpenGate>) -> BackendFactory {
+    let inner = factory.factory();
+    Arc::new(move |selector, shared| {
+        gate.wait();
+        inner(selector, shared)
+    })
+}
+
+fn load_file_with_id(
+    handle: &AudioEngineHandle,
+    path: &std::path::Path,
+    autoplay: bool,
+    request_id: Option<u64>,
+) -> Result<(), AudioError> {
+    handle.send_command(
+        AudioCommand::Load {
+            source: AudioSource::LocalFile {
+                path: path.to_path_buf(),
+            },
+            start_ms: 0,
+            autoplay,
+            gain: 1.0,
+            track_id: Some("track-1".to_string()),
+        },
+        request_id,
+    )
+}
+
+/// Minimal `ControlState` for deterministic unit tests of event attribution and
+/// channel policy without running a full engine.
+fn minimal_control_state(event_capacity: usize) -> (ControlState, Receiver<AudioEvent>) {
+    let (event_tx, event_rx) = bounded::<AudioEvent>(event_capacity);
+    let (decoder_event_tx, _decoder_event_rx) = bounded::<DecoderEvent>(8);
+    let shared = Arc::new(StreamShared::new(1.0, false));
+    let snapshot = Arc::new(std::sync::RwLock::new(initial_snapshot(1.0, false)));
+    let diagnostics = Arc::new(SharedDiagnostics::default());
+    let factory: BackendFactory = Arc::new(|_, _| Err(AudioError::internal("no backend")));
+    let state = ControlState {
+        shared,
+        snapshot,
+        diagnostics,
+        factory,
+        options: test_options(),
+        device_selector: None,
+        event_tx,
+        decoder_event_tx,
+        critical_events_dropped: 0,
+        lossy_events_dropped: 0,
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        status: PlaybackStatus::Idle,
+        buffering: false,
+        track_id: None,
+        source_path: None,
+        duration_ms: None,
+        epoch: 0,
+        revision: 0,
+        error: None,
+        error_revision: None,
+        active_request_id: None,
+        epoch_origin_request_id: None,
+        epoch_intent_overridden: false,
+        last_command_id: None,
+        backend: None,
+        output_info: None,
+        decoder: None,
+        current_pushed: None,
+        epoch_out_rate: 0,
+        epoch_base_position_ms: 0,
+        epoch_render_baseline: 0,
+        target: ResumeTarget::Ready,
+        last_intent: None,
+        eof_epoch: None,
+        awaiting_prepared_epoch: None,
+        recovery_attempts: 0,
+        last_underrun_count: 0,
+        underrun_since: None,
+        last_underrun_delta: Instant::now(),
+        last_tick: None,
+        seek_previous_position_ms: None,
+        seek_ack_deadline: None,
+    };
+    (state, event_rx)
+}
+
 fn load_file(
     handle: &AudioEngineHandle,
     path: &std::path::Path,
@@ -415,12 +535,16 @@ fn load_play_pause_resume_volume_mute_stop_lifecycle() {
     assert!(peak(&out) > 0.1);
 
     let events = drain_events(&engine);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AudioEvent {
+            kind: AudioEventKind::DeviceChanged { .. },
+            ..
+        }
+    )));
     assert!(events
         .iter()
-        .any(|e| matches!(e, AudioEvent::DeviceChanged { .. })));
-    assert!(events
-        .iter()
-        .any(|e| matches!(e, AudioEvent::StateChanged(s) if s.status == PlaybackStatus::Paused)));
+        .any(|e| matches!(e, AudioEvent { kind: AudioEventKind::StateChanged(s), .. } if s.status == PlaybackStatus::Paused)));
 
     engine.shutdown();
     assert!(factory.closed_count.load(Ordering::SeqCst) >= 2);
@@ -492,10 +616,16 @@ fn seek_moves_to_target_and_rapid_seeks_keep_latest_epoch() {
     let events = drain_events(&engine);
     for event in &events {
         match event {
-            AudioEvent::StateChanged(s) => {
+            AudioEvent {
+                kind: AudioEventKind::StateChanged(s),
+                ..
+            } => {
                 assert!(s.epoch <= expected_epoch, "stale epoch event leaked");
             }
-            AudioEvent::Error(e) => panic!("unexpected error event: {e}"),
+            AudioEvent {
+                kind: AudioEventKind::Error { .. },
+                ..
+            } => panic!("unexpected error event"),
             _ => {}
         }
     }
@@ -559,7 +689,7 @@ fn natural_end_emits_track_ended_and_ended_state() {
     let events = drain_events(&engine);
     assert!(events.iter().any(|e| matches!(
         e,
-        AudioEvent::TrackEnded { track_id: Some(id), epoch } if id == "track-1" && *epoch == snap.epoch
+        AudioEvent { kind: AudioEventKind::TrackEnded { track_id: Some(id), .. }, .. } if id == "track-1"
     )));
 
     // Output after Ended is silence; Play is ignored (Host reloads).
@@ -638,7 +768,7 @@ fn corrupt_and_missing_sources_report_structured_errors() {
     let events = drain_events(&engine);
     assert!(events
         .iter()
-        .any(|e| matches!(e, AudioEvent::Error(err) if err.code == code)));
+        .any(|e| matches!(e, AudioEvent { kind: AudioEventKind::Error { error: err, .. }, .. } if err.code == code)));
 
     // Validation errors.
     assert_eq!(
@@ -712,7 +842,7 @@ fn underrun_is_counted_and_playback_recovers() {
     let events = drain_events(&engine);
     assert!(events
         .iter()
-        .any(|e| matches!(e, AudioEvent::Underrun { count_delta } if *count_delta > 0)));
+        .any(|e| matches!(e, AudioEvent { kind: AudioEventKind::Underrun { count_delta }, .. } if *count_delta > 0)));
 
     // Wait for the decoder to refill, then continue playing without error.
     thread::sleep(Duration::from_millis(120));
@@ -748,7 +878,11 @@ fn sustained_underrun_over_one_second_enters_buffering_state() {
     for _ in 0..8 {
         let _ = factory.pump_latest(300_000);
         for event in engine.events().try_iter() {
-            if let AudioEvent::StateChanged(s) = event {
+            if let AudioEvent {
+                kind: AudioEventKind::StateChanged(s),
+                ..
+            } = event
+            {
                 if s.status == PlaybackStatus::Playing && s.buffering {
                     saw_buffering = true;
                 }
@@ -759,7 +893,11 @@ fn sustained_underrun_over_one_second_enters_buffering_state() {
     thread::sleep(Duration::from_millis(80));
     // Drain events emitted during the final sleep as well.
     for event in engine.events().try_iter() {
-        if let AudioEvent::StateChanged(s) = event {
+        if let AudioEvent {
+            kind: AudioEventKind::StateChanged(s),
+            ..
+        } = event
+        {
             if s.status == PlaybackStatus::Playing && s.buffering {
                 saw_buffering = true;
             }
@@ -819,7 +957,7 @@ fn stream_error_recovers_once_at_saved_position() {
     let events = drain_events(&engine);
     assert!(events.iter().any(|e| matches!(
         e,
-        AudioEvent::Error(err) if err.code == ApiErrorCode::AudioDeviceLost
+        AudioEvent { kind: AudioEventKind::Error { error: err, .. }, .. } if err.code == ApiErrorCode::AudioDeviceLost
     )));
     engine.shutdown();
 }
@@ -1022,7 +1160,13 @@ fn rapid_many_seeks_with_concurrent_pumping_preserve_latest_epoch() {
     assert_eq!(diag.detached_decoders, 0);
     let events = drain_events(&engine);
     assert!(
-        !events.iter().any(|e| matches!(e, AudioEvent::Error(_))),
+        !events.iter().any(|e| matches!(
+            e,
+            AudioEvent {
+                kind: AudioEventKind::Error { .. },
+                ..
+            }
+        )),
         "unexpected error event during rapid seeks"
     );
 
@@ -1079,7 +1223,13 @@ fn mixed_load_seek_pause_stop_cycles_release_all_resources() {
 
     let events = drain_events(&engine);
     assert!(
-        !events.iter().any(|e| matches!(e, AudioEvent::Error(_))),
+        !events.iter().any(|e| matches!(
+            e,
+            AudioEvent {
+                kind: AudioEventKind::Error { .. },
+                ..
+            }
+        )),
         "unexpected error event during mixed cycles"
     );
     let diag = handle.diagnostics();
@@ -1087,4 +1237,763 @@ fn mixed_load_seek_pause_stop_cycles_release_all_resources() {
     assert_eq!(diag.internal_warning_count, 0);
     engine.shutdown();
     assert_eq!(factory.closed_count.load(Ordering::SeqCst), cycles);
+}
+
+#[test]
+fn command_events_carry_request_id_and_epoch_origin() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+
+    load_file_with_id(&handle, &wav.path(), true, Some(1)).unwrap();
+    assert!(wait_pumping(&factory, 3000, 512, || {
+        let s = handle.snapshot();
+        s.status == PlaybackStatus::Playing
+    }));
+
+    handle.send_command(AudioCommand::Pause, Some(2)).unwrap();
+    assert_eq!(handle.snapshot().status, PlaybackStatus::Paused);
+    assert_eq!(handle.snapshot().request_id, Some(2));
+
+    // Convenience methods delegate `send_command(_, None)`: None, not 0.
+    handle.play().unwrap();
+    assert_eq!(handle.snapshot().request_id, None);
+    assert!(wait_pumping(&factory, 5000, 1_000, || {
+        handle.snapshot().status == PlaybackStatus::Ended
+    }));
+
+    let events = drain_events(&engine);
+    assert!(
+        !events.iter().any(|e| e.meta.request_id == Some(0)),
+        "0 must never be used as a request id sentinel"
+    );
+
+    let mut saw_loading_request_1 = false;
+    let mut saw_prepared_playing_request_1 = false;
+    let mut saw_paused_request_2 = false;
+    let mut saw_legacy_playing_request_none = false;
+    let mut saw_device_request_1 = false;
+    let mut saw_track_ended_request_1 = false;
+
+    for event in &events {
+        match event {
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::StateChanged(s),
+            } => {
+                assert_eq!(meta.epoch, s.epoch);
+                assert_eq!(meta.revision, s.revision);
+                assert_eq!(meta.request_id, s.request_id);
+                match (s.status, meta.request_id) {
+                    (PlaybackStatus::Loading, Some(1)) => saw_loading_request_1 = true,
+                    (PlaybackStatus::Playing, Some(1)) => saw_prepared_playing_request_1 = true,
+                    (PlaybackStatus::Paused, Some(2)) => saw_paused_request_2 = true,
+                    (PlaybackStatus::Playing, None) => saw_legacy_playing_request_none = true,
+                    _ => {}
+                }
+            }
+            AudioEvent {
+                kind: AudioEventKind::DeviceChanged { .. },
+                ..
+            } => {
+                assert_eq!(event.meta.request_id, Some(1));
+                saw_device_request_1 = true;
+            }
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::TrackEnded { track_id },
+            } => {
+                assert_eq!(meta.request_id, Some(1));
+                assert_eq!(track_id.as_deref(), Some("track-1"));
+                let snap = handle.snapshot();
+                assert_eq!(meta.epoch, snap.epoch);
+                assert_eq!(meta.revision, snap.revision);
+                saw_track_ended_request_1 = true;
+            }
+            AudioEvent {
+                kind: AudioEventKind::PositionTick { .. },
+                ..
+            } => {
+                assert_eq!(event.meta.request_id, None);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    assert!(
+        saw_loading_request_1,
+        "sync Load state must carry request 1"
+    );
+    assert!(
+        saw_prepared_playing_request_1,
+        "epoch-origin Prepared must carry request 1"
+    );
+    assert!(
+        saw_paused_request_2,
+        "sync Pause state must carry request 2"
+    );
+    assert!(
+        saw_legacy_playing_request_none,
+        "convenience command must not invent a request id"
+    );
+    assert!(
+        saw_device_request_1,
+        "sync DeviceChanged must carry request 1"
+    );
+    assert!(
+        saw_track_ended_request_1,
+        "TrackEnded must carry the epoch origin request"
+    );
+}
+
+#[test]
+fn async_decoder_failure_carries_origin_track_id_and_error_revision() {
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+
+    // Synchronous Load failure must not emit an engine Error event.
+    let missing = temp_wav_path("missing_sync_source");
+    let err = load_file_with_id(&handle, &missing, true, Some(43)).unwrap_err();
+    assert_eq!(err.code, ApiErrorCode::AudioSourceNotFound);
+    let events = drain_events(&engine);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.kind, AudioEventKind::Error { .. })),
+        "sync command failure must not emit an engine Error event"
+    );
+    let snap = handle.snapshot();
+    assert_eq!(snap.status, PlaybackStatus::Error);
+    assert_eq!(snap.request_id, Some(43));
+    assert_eq!(snap.error_revision, Some(snap.revision));
+    assert!(snap.error.is_some());
+
+    // Async decoder failure carries the failed epoch origin, track id and the
+    // error publication revision.
+    let bad = TempWav::corrupt();
+    load_file_with_id(&handle, &bad.path(), true, Some(42)).unwrap();
+    assert!(wait_until(3000, || {
+        handle.snapshot().status == PlaybackStatus::Error
+    }));
+    let snap = handle.snapshot();
+    assert_eq!(snap.request_id, Some(42));
+    assert_eq!(snap.track_id.as_deref(), Some("track-1"));
+    assert_eq!(snap.error_revision, Some(snap.revision));
+    let error_revision = snap.error_revision.unwrap();
+
+    let events = drain_events(&engine);
+    let mut saw_error_state = false;
+    let mut saw_error_event = false;
+    for event in &events {
+        match event {
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::StateChanged(s),
+            } => {
+                if s.status == PlaybackStatus::Error && s.epoch == snap.epoch {
+                    assert_eq!(meta.epoch, s.epoch);
+                    assert_eq!(meta.revision, s.revision);
+                    assert_eq!(meta.request_id, Some(42));
+                    assert_eq!(s.error_revision, Some(error_revision));
+                    saw_error_state = true;
+                }
+            }
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::Error { error, track_id },
+            } => {
+                assert_eq!(meta.epoch, snap.epoch);
+                assert_eq!(meta.revision, error_revision);
+                assert_eq!(meta.request_id, Some(42));
+                assert_eq!(track_id.as_deref(), Some("track-1"));
+                assert!(matches!(
+                    error.code,
+                    ApiErrorCode::AudioUnsupportedFormat | ApiErrorCode::AudioDecodeFailed
+                ));
+                saw_error_event = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_error_state, "async failure must publish Error state");
+    assert!(saw_error_event, "async failure must emit one Error event");
+
+    engine.shutdown();
+}
+
+#[test]
+fn stream_fault_in_idle_and_stopped_updates_snapshot_error() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+
+    // Idle device fault: track_id is None, request id is None, but the
+    // snapshot records the error and its revision.
+    handle.shared.note_stream_error(ERR_DEVICE_NOT_AVAILABLE);
+    assert!(wait_until(2000, || { handle.snapshot().error.is_some() }));
+    let snap = handle.snapshot();
+    assert_eq!(snap.status, PlaybackStatus::Idle);
+    assert_eq!(snap.track_id, None);
+    assert_eq!(snap.request_id, None);
+    assert_eq!(snap.error_revision, Some(snap.revision));
+    let error_revision = snap.error_revision.unwrap();
+
+    let events = drain_events(&engine);
+    let mut saw_idle_error_state = false;
+    let mut saw_idle_error_event = false;
+    for event in &events {
+        match event {
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::StateChanged(s),
+            } => {
+                if s.status == PlaybackStatus::Idle && s.error.is_some() {
+                    assert_eq!(meta.epoch, s.epoch);
+                    assert_eq!(meta.revision, s.revision);
+                    assert_eq!(meta.request_id, None);
+                    assert_eq!(s.error_revision, Some(error_revision));
+                    saw_idle_error_state = true;
+                }
+            }
+            AudioEvent {
+                meta,
+                kind: AudioEventKind::Error { error: _, track_id },
+            } => {
+                assert_eq!(meta.request_id, None);
+                assert!(track_id.is_none());
+                assert_eq!(meta.epoch, snap.epoch);
+                assert_eq!(meta.revision, error_revision);
+                saw_idle_error_event = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_idle_error_state,
+        "Idle fault must publish state with error"
+    );
+    assert!(saw_idle_error_event, "Idle fault must emit Error event");
+
+    // A valid load clears the error.
+    load_file_with_id(&handle, &wav.path(), true, Some(5)).unwrap();
+    assert!(wait_until(3000, || {
+        handle.snapshot().status == PlaybackStatus::Playing
+    }));
+    assert!(handle.snapshot().error.is_none());
+    handle.stop().unwrap();
+    assert_eq!(handle.snapshot().status, PlaybackStatus::Stopped);
+    assert!(handle.snapshot().error.is_none());
+
+    // Stopped device fault keeps the last track id as context.
+    handle.shared.note_stream_error(ERR_DEVICE_NOT_AVAILABLE);
+    assert!(wait_until(2000, || { handle.snapshot().error.is_some() }));
+    let snap = handle.snapshot();
+    assert_eq!(snap.status, PlaybackStatus::Stopped);
+    assert_eq!(snap.track_id.as_deref(), Some("track-1"));
+    assert_eq!(snap.request_id, None);
+    assert_eq!(snap.error_revision, Some(snap.revision));
+    let error_revision = snap.error_revision.unwrap();
+
+    let events = drain_events(&engine);
+    let mut saw_stopped_error_event = false;
+    for event in &events {
+        if let AudioEvent {
+            meta,
+            kind: AudioEventKind::Error { error: _, track_id },
+        } = event
+        {
+            assert_eq!(meta.request_id, None);
+            assert_eq!(track_id.as_deref(), Some("track-1"));
+            assert_eq!(meta.epoch, snap.epoch);
+            assert_eq!(meta.revision, error_revision);
+            saw_stopped_error_event = true;
+        }
+    }
+    assert!(
+        saw_stopped_error_event,
+        "Stopped fault must emit Error with preserved track id"
+    );
+
+    engine.shutdown();
+}
+
+#[test]
+fn unit_event_attribution_and_error_revision() {
+    let (mut state, rx) = minimal_control_state(64);
+    state.status = PlaybackStatus::Playing;
+    state.track_id = Some("track-1".into());
+    state.duration_ms = Some(2_000);
+    state.epoch = 3;
+    state.revision = 5;
+    state.last_tick = None;
+
+    state.periodic_tick();
+    let tick1 = rx.try_recv().unwrap();
+    match &tick1 {
+        AudioEvent {
+            meta,
+            kind:
+                AudioEventKind::PositionTick {
+                    position_ms,
+                    track_id,
+                    duration_ms,
+                    ..
+                },
+        } => {
+            assert_eq!(meta.epoch, 3);
+            assert_eq!(meta.revision, 5);
+            assert_eq!(meta.request_id, None);
+            assert_eq!(track_id.as_deref(), Some("track-1"));
+            assert_eq!(*duration_ms, Some(2_000));
+            assert_eq!(*position_ms, 0, "fresh clock starts at position 0");
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    assert_eq!(state.revision, 5, "ticks must not bump revision");
+
+    // Multiple PositionTicks with the same epoch/revision are legal.
+    state.last_tick = None;
+    state.periodic_tick();
+    let tick2 = rx.try_recv().unwrap();
+    assert_eq!(tick1.meta.epoch, tick2.meta.epoch);
+    assert_eq!(tick1.meta.revision, tick2.meta.revision);
+    assert_eq!(tick2.meta.request_id, None);
+
+    // error_revision: first publication, unchanged carry-over, clear, new error.
+    state.set_error(lyrion_core::ApiError::new(
+        ApiErrorCode::AudioDecodeFailed,
+        "boom",
+    ));
+    state.publish_state_attributed(Some(7));
+    let first_error_state = rx.try_recv().unwrap();
+    match &first_error_state {
+        AudioEvent {
+            meta,
+            kind: AudioEventKind::StateChanged(s),
+        } => {
+            assert_eq!(meta.request_id, Some(7));
+            assert_eq!(meta.epoch, s.epoch);
+            assert_eq!(meta.revision, s.revision);
+            assert_eq!(s.error_revision, Some(s.revision));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    let first_error_revision = match &first_error_state {
+        AudioEvent {
+            kind: AudioEventKind::StateChanged(s),
+            ..
+        } => s.revision,
+        _ => unreachable!(),
+    };
+
+    state.publish_state_attributed(None);
+    let carry_state = rx.try_recv().unwrap();
+    match &carry_state {
+        AudioEvent {
+            kind: AudioEventKind::StateChanged(s),
+            ..
+        } => {
+            assert!(s.revision > first_error_revision);
+            assert_eq!(s.error_revision, Some(first_error_revision));
+            assert_eq!(s.request_id, None);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    state.clear_error();
+    state.publish_state_attributed(None);
+    let cleared = rx.try_recv().unwrap();
+    match &cleared {
+        AudioEvent {
+            kind: AudioEventKind::StateChanged(s),
+            ..
+        } => {
+            assert!(s.error.is_none());
+            assert_eq!(s.error_revision, None);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    state.set_error(lyrion_core::ApiError::new(
+        ApiErrorCode::AudioDecodeFailed,
+        "boom",
+    ));
+    state.publish_state_attributed(None);
+    let new_error = rx.try_recv().unwrap();
+    match &new_error {
+        AudioEvent {
+            kind: AudioEventKind::StateChanged(s),
+            ..
+        } => {
+            assert!(s.error_revision.unwrap() > first_error_revision);
+            assert_eq!(s.error_revision, Some(s.revision));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+}
+
+#[test]
+fn unit_intent_override_and_decoder_failure_origin() {
+    let (mut state, rx) = minimal_control_state(64);
+    state.epoch = 1;
+    state.awaiting_prepared_epoch = Some(1);
+    state.status = PlaybackStatus::Loading;
+    state.target = ResumeTarget::Ready;
+    state.last_intent = Some(ResumeTarget::Ready);
+    state.epoch_origin_request_id = Some(1);
+    state.active_request_id = Some(2);
+
+    state.handle_play().unwrap();
+    assert!(
+        state.epoch_intent_overridden,
+        "a different request id modifying deferred intent must be recorded"
+    );
+    state.active_request_id = None;
+    state.on_prepared(1, Some(1_000));
+    let prepared = rx.try_recv().unwrap();
+    match &prepared {
+        AudioEvent {
+            meta,
+            kind: AudioEventKind::StateChanged(s),
+        } => {
+            assert_eq!(s.status, PlaybackStatus::Playing);
+            assert_eq!(s.request_id, None);
+            assert_eq!(meta.request_id, None);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    // Same request id (Repeat::One seek+play) is not an override.
+    let (mut state, rx) = minimal_control_state(64);
+    state.epoch = 7;
+    state.awaiting_prepared_epoch = Some(7);
+    state.status = PlaybackStatus::Seeking;
+    state.target = ResumeTarget::Paused;
+    state.last_intent = Some(ResumeTarget::Paused);
+    state.epoch_origin_request_id = Some(11);
+    state.active_request_id = Some(11);
+    state.handle_play().unwrap();
+    assert!(!state.epoch_intent_overridden);
+    state.active_request_id = None;
+    state.on_prepared(7, Some(1_000));
+    let prepared = rx.try_recv().unwrap();
+    match &prepared {
+        AudioEvent {
+            meta,
+            kind: AudioEventKind::StateChanged(s),
+        } => {
+            assert_eq!(s.status, PlaybackStatus::Playing);
+            assert_eq!(s.request_id, Some(11));
+            assert_eq!(meta.request_id, Some(11));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+
+    // Decoder failure captures the origin before next_epoch and emits one
+    // StateChanged + one Error on the bumped epoch.
+    let (mut state, rx) = minimal_control_state(64);
+    state.epoch = 5;
+    state.epoch_origin_request_id = Some(9);
+    state.status = PlaybackStatus::Playing;
+    state.track_id = Some("track-A".into());
+    state.awaiting_prepared_epoch = None;
+    state.decoder = None;
+    state.on_decoder_failed(5, AudioError::decode_failed("bad"));
+
+    let state_event = rx.try_recv().unwrap();
+    let error_event = rx.try_recv().unwrap();
+    match &state_event {
+        AudioEvent {
+            meta,
+            kind: AudioEventKind::StateChanged(s),
+        } => {
+            assert_eq!(s.status, PlaybackStatus::Error);
+            assert_eq!(s.epoch, 6);
+            assert_eq!(s.request_id, Some(9));
+            assert_eq!(s.track_id.as_deref(), Some("track-A"));
+            assert_eq!(s.error_revision, Some(s.revision));
+            assert_eq!(meta.epoch, 6);
+            assert_eq!(meta.revision, s.revision);
+            assert_eq!(meta.request_id, Some(9));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    match &error_event {
+        AudioEvent {
+            meta,
+            kind: AudioEventKind::Error { error, track_id },
+        } => {
+            assert_eq!(meta.epoch, 6);
+            assert_eq!(meta.revision, state_event.meta.revision);
+            assert_eq!(meta.request_id, Some(9));
+            assert_eq!(track_id.as_deref(), Some("track-A"));
+            assert_eq!(error.code, ApiErrorCode::AudioDecodeFailed);
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+}
+
+#[test]
+fn unit_critical_and_lossy_emit_policy() {
+    let (mut state, _rx) = minimal_control_state(16);
+    let dummy = AudioEvent {
+        meta: state.event_meta(None),
+        kind: AudioEventKind::Underrun { count_delta: 1 },
+    };
+
+    for _ in 0..16 {
+        let _ = state.event_tx.try_send(dummy.clone());
+    }
+
+    let started = Instant::now();
+    state.emit_lossy(dummy.clone());
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "lossy emit must not block"
+    );
+    assert_eq!(state.lossy_events_dropped, 1);
+    assert_eq!(
+        state
+            .diagnostics
+            .lossy_events_dropped
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    let started = Instant::now();
+    state.emit_critical(dummy.clone());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(1_000),
+        "critical emit should wait EVENT_CRITICAL_SEND_TIMEOUT then drop: {elapsed:?}"
+    );
+    assert_eq!(state.critical_events_dropped, 1);
+    assert_eq!(
+        state
+            .diagnostics
+            .critical_events_dropped
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn shutdown_done_is_signaled_after_state_drop() {
+    let factory = FakeFactory::new();
+    let inner = factory.factory();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let flag = DropFlag(Arc::clone(&dropped));
+    let probe_factory: BackendFactory = Arc::new(move |selector, shared| {
+        let _keep_flag_alive = &flag;
+        inner(selector, shared)
+    });
+
+    let mut engine = AudioEngine::start_with_factory(test_options(), probe_factory).unwrap();
+    engine.shutdown_requested.store(true, Ordering::Release);
+    engine.handle.try_nudge_shutdown();
+
+    let exit = engine
+        .control_done
+        .recv_timeout(Duration::from_secs(1))
+        .expect("control done");
+    assert_eq!(exit, LoopExit::Done);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "ControlState must be dropped before done is signaled"
+    );
+    let _ = engine.control_join.take();
+}
+
+#[test]
+fn control_thread_panic_reports_loop_exit_panicked() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let panicking: BackendFactory = Arc::new(
+        |_selector, _shared| -> Result<Box<dyn OutputBackend>, AudioError> {
+            panic!("simulated audio control panic")
+        },
+    );
+    let mut engine = AudioEngine::start_with_factory(test_options(), panicking).unwrap();
+    let handle = engine.handle();
+
+    let err = load_file_with_id(&handle, &wav.path(), true, Some(1)).unwrap_err();
+    assert_eq!(err.code, ApiErrorCode::AudioInternal);
+
+    let exit = engine
+        .control_done
+        .recv_timeout(Duration::from_secs(1))
+        .expect("control done");
+    match exit {
+        LoopExit::Panicked(msg) => {
+            assert!(
+                msg.contains("simulated audio control panic"),
+                "panic message not forwarded: {msg}"
+            );
+        }
+        other => panic!("expected LoopExit::Panicked, got {other:?}"),
+    }
+    let _ = engine.control_join.take();
+}
+
+#[test]
+fn full_command_channel_send_timeout_and_shutdown_detach() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let factory = FakeFactory::new();
+    let gate = Arc::new(OpenGate::default());
+    let engine = AudioEngine::start_with_factory(
+        test_options(),
+        factory_with_open_gate(&factory, gate.clone()),
+    )
+    .unwrap();
+    let handle = engine.handle();
+
+    let load_handle = handle.clone();
+    let wav_path = wav.path();
+    let load_thread =
+        thread::spawn(move || load_file_with_id(&load_handle, &wav_path, true, Some(1)));
+    assert!(
+        wait_until(2000, || gate.entered.load(Ordering::Acquire)),
+        "control thread did not enter the blocked factory"
+    );
+
+    let capacity = super::COMMAND_CHANNEL_CAPACITY;
+    let mut filled = 0usize;
+    loop {
+        let (reply_tx, _reply_rx) = bounded(1);
+        match handle.cmd_tx.try_send(super::EngineMessage {
+            command: AudioCommand::Pause,
+            request_id: None,
+            reply: reply_tx,
+        }) {
+            Ok(()) => filled += 1,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(filled, capacity, "command channel must be full");
+
+    let started = Instant::now();
+    let err = handle
+        .send_command(AudioCommand::Pause, Some(99))
+        .unwrap_err();
+    let send_elapsed = started.elapsed();
+    assert_eq!(err.code, ApiErrorCode::AudioInternal);
+    assert!(
+        send_elapsed >= Duration::from_millis(450) && send_elapsed < Duration::from_millis(1_500),
+        "full-channel send should return within COMMAND_SEND_TIMEOUT: {send_elapsed:?}"
+    );
+
+    let started = Instant::now();
+    engine.shutdown();
+    let shutdown_elapsed = started.elapsed();
+    assert!(
+        shutdown_elapsed >= Duration::from_millis(1_800)
+            && shutdown_elapsed < Duration::from_millis(3_500),
+        "blocked shutdown should detach after AUDIO_CONTROL_SHUTDOWN_TIMEOUT: {shutdown_elapsed:?}"
+    );
+
+    gate.release();
+    assert!(
+        wait_until(2000, || factory.closed_count.load(Ordering::SeqCst) >= 1),
+        "detached control thread should release the backend after shutdown"
+    );
+    let _ = load_thread.join().expect("load thread");
+}
+
+#[test]
+fn command_ack_timeout_returns_audio_internal() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let factory = FakeFactory::new();
+    let gate = Arc::new(OpenGate::default());
+    let engine = AudioEngine::start_with_factory(
+        test_options(),
+        factory_with_open_gate(&factory, gate.clone()),
+    )
+    .unwrap();
+    let handle = engine.handle();
+
+    let load_handle = handle.clone();
+    let wav_path = wav.path();
+    let load_thread =
+        thread::spawn(move || load_file_with_id(&load_handle, &wav_path, true, Some(1)));
+    assert!(
+        wait_until(2000, || gate.entered.load(Ordering::Acquire)),
+        "control thread did not enter the blocked factory"
+    );
+
+    let ack_handle = handle.clone();
+    let ack_thread = thread::spawn(move || {
+        let started = Instant::now();
+        let result = ack_handle.send_command(AudioCommand::Pause, Some(2));
+        (started.elapsed(), result)
+    });
+    let (elapsed, result) = ack_thread.join().unwrap();
+    assert_eq!(result.unwrap_err().code, ApiErrorCode::AudioInternal);
+    assert!(
+        elapsed >= Duration::from_millis(4_800) && elapsed < Duration::from_millis(6_000),
+        "ack timeout should take COMMAND_ACK_TIMEOUT: {elapsed:?}"
+    );
+
+    gate.release();
+    let load_result = load_thread.join().expect("load thread");
+    // An ack timeout does not cancel the command: the Load still executes.
+    // Accept either a successful ack or the documented ack-timeout error.
+    assert!(
+        load_result.is_ok()
+            || matches!(load_result, Err(ref e) if e.code == ApiErrorCode::AudioInternal),
+        "blocked Load result: {load_result:?}"
+    );
+    assert!(
+        wait_until(2000, || handle.snapshot().track_id.is_some()),
+        "blocked Load should execute after release"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn critical_event_full_channel_is_counted() {
+    let factory = FakeFactory::new();
+    let options = EngineOptions {
+        event_capacity: 16,
+        ..test_options()
+    };
+    let engine = start_engine(&factory, options);
+    let handle = engine.handle();
+
+    for i in 0..17u8 {
+        handle.set_muted(i % 2 == 0).unwrap();
+    }
+    assert!(
+        handle.diagnostics().critical_events_dropped >= 1,
+        "a full critical event channel should increment the drop counter"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn residual_engine_control_after_shutdown_fails_safely() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 0.3);
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+    load_file_with_id(&handle, &wav.path(), true, Some(1)).unwrap();
+    assert!(wait_until(3000, || {
+        handle.snapshot().status == PlaybackStatus::Playing
+    }));
+    let events = engine.events();
+    engine.shutdown();
+
+    let err = handle
+        .send_command(AudioCommand::Pause, Some(9))
+        .unwrap_err();
+    assert_eq!(err.code, ApiErrorCode::AudioInternal);
+    assert!(
+        handle.snapshot().status == PlaybackStatus::Playing
+            || handle.snapshot().status == PlaybackStatus::Paused
+    );
+    // Drain events buffered before shutdown; after the control thread
+    // released its state the sender is gone, so no new events can arrive.
+    while events.try_recv().is_ok() {}
+    assert!(events.try_recv().is_err());
 }

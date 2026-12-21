@@ -15,7 +15,7 @@ use lyrion_core::{
     ApiError, ApiErrorCode, ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData,
     DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary, OutputDevice,
     PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
-    ScanInfo, ScanStatus, SettingValues, API_VERSION,
+    ScanStatus, SettingValues, API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
@@ -111,146 +111,165 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn latest_active_scan(state: &AppState, latest: &Option<ScanInfo>) -> Option<ScanInfo> {
-    let _ = state;
-    latest.as_ref().and_then(|scan| {
-        if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
-            Some(scan.clone())
-        } else {
-            None
-        }
-    })
-}
-
 #[tauri::command]
-fn app_bootstrap(app: tauri::AppHandle, state: State<'_, AppState>) -> ApiResult<BootstrapData> {
-    let settings = state.db.load_settings()?;
-    let (track_count, album_count, artist_count, playlist_count, missing_count) =
-        state.db.library_counts()?;
-    let root_count = state.db.root_count()?;
-    let providers = state.db.list_provider_infos()?;
-    let latest_scan = state.db.latest_scan_task()?;
-    let active_scan = latest_active_scan(&state, &latest_scan);
+async fn app_bootstrap(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> ApiResult<BootstrapData> {
+    let db = Arc::clone(&state.db);
+    let player = state.player.as_ref().map(|p| p.handle());
+    run_blocking(move || {
+        let settings = db.load_settings()?;
+        let (track_count, album_count, artist_count, playlist_count, missing_count) =
+            db.library_counts()?;
+        let root_count = db.root_count()?;
+        let providers = db.list_provider_infos()?;
+        let latest_scan = db.latest_scan_task()?;
+        let active_scan = latest_scan.as_ref().and_then(|scan| {
+            if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
+                Some(scan.clone())
+            } else {
+                None
+            }
+        });
 
-    let (player, queue) = match state.player.as_ref() {
-        Some(p) => match p.handle().get_state() {
-            Ok(view) => (view.playback, view.queue),
-            Err(e) => {
-                tracing::warn!("player state unavailable, serving idle: {e}");
+        let (player, queue) = match player {
+            Some(p) => match p.get_state() {
+                Ok(view) => (view.playback, view.queue),
+                Err(e) => {
+                    tracing::warn!("player state unavailable, serving idle: {e}");
+                    let mut snap = PlaybackStateSnapshot::idle(now_ms());
+                    snap.volume = settings.audio.volume;
+                    snap.muted = settings.audio.muted;
+                    (snap, QueueSnapshot::empty())
+                }
+            },
+            None => {
                 let mut snap = PlaybackStateSnapshot::idle(now_ms());
                 snap.volume = settings.audio.volume;
                 snap.muted = settings.audio.muted;
                 (snap, QueueSnapshot::empty())
             }
-        },
-        None => {
-            let mut snap = PlaybackStateSnapshot::idle(now_ms());
-            snap.volume = settings.audio.volume;
-            snap.muted = settings.audio.muted;
-            (snap, QueueSnapshot::empty())
-        }
-    };
+        };
 
-    tracing::info!(
-        track_count,
-        root_count,
-        provider_count = providers.len(),
-        "IPC app_bootstrap served"
-    );
-
-    Ok(BootstrapData {
-        api_version: API_VERSION,
-        app: app_info(&app),
-        settings,
-        library_summary: LibrarySummary {
+        tracing::info!(
             track_count,
-            album_count,
-            artist_count,
-            playlist_count,
-            missing_count,
             root_count,
-            last_scan: latest_scan,
-            revision: 0,
-        },
-        player,
-        queue,
-        providers,
-        active_scan,
+            provider_count = providers.len(),
+            "IPC app_bootstrap served"
+        );
+
+        Ok(BootstrapData {
+            api_version: API_VERSION,
+            app: app_info(&app),
+            settings,
+            library_summary: LibrarySummary {
+                track_count,
+                album_count,
+                artist_count,
+                playlist_count,
+                missing_count,
+                root_count,
+                last_scan: latest_scan,
+                revision: 0,
+            },
+            player,
+            queue,
+            providers,
+            active_scan,
+        })
     })
+    .await
 }
 
 #[tauri::command]
-fn settings_get(state: State<'_, AppState>) -> ApiResult<SettingValues> {
-    state.db.load_settings()
+async fn settings_get(state: State<'_, AppState>) -> ApiResult<SettingValues> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.load_settings()).await
 }
 
 #[tauri::command]
-fn library_list_roots(state: State<'_, AppState>) -> ApiResult<Vec<LibraryRoot>> {
-    state.db.list_roots()
+async fn library_list_roots(state: State<'_, AppState>) -> ApiResult<Vec<LibraryRoot>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_roots()).await
 }
 
 #[tauri::command]
-fn providers_list(state: State<'_, AppState>) -> ApiResult<Vec<ProviderInfo>> {
-    state.db.list_provider_infos()
+async fn providers_list(state: State<'_, AppState>) -> ApiResult<Vec<ProviderInfo>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_provider_infos()).await
 }
 
 #[tauri::command]
-fn diagnostics_get(
+async fn diagnostics_get(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> ApiResult<DiagnosticsData> {
-    let latest_scan = state.db.latest_scan_task()?;
-    let active = latest_active_scan(&state, &latest_scan);
-    let schema_version = state.db.schema_version().map_err(|e| e.to_api_error())?;
-    let size_bytes = fs::metadata(&state.db_path).ok().map(|m| m.len());
-    let providers = state
-        .db
-        .list_provider_infos()?
-        .into_iter()
-        .map(|p| DiagnosticsProvider {
-            id: p.id,
-            kind: p.kind,
-            name: p.name,
-            enabled: p.enabled,
-            removed: p.removed,
-            status: p.status,
-            status_message: p.status_message,
-            last_error_code: p.last_error_code,
-        })
-        .collect();
+    let db = Arc::clone(&state.db);
+    let db_path = state.db_path.clone();
+    let log_dir = state.log_dir.clone();
+    let player = state.player.as_ref().map(|p| p.handle());
+    run_blocking(move || {
+        let latest_scan = db.latest_scan_task()?;
+        let active = latest_scan.as_ref().and_then(|scan| {
+            if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
+                Some(scan.clone())
+            } else {
+                None
+            }
+        });
+        let schema_version = db.schema_version().map_err(|e| e.to_api_error())?;
+        let size_bytes = fs::metadata(&db_path).ok().map(|m| m.len());
+        let providers = db
+            .list_provider_infos()?
+            .into_iter()
+            .map(|p| DiagnosticsProvider {
+                id: p.id,
+                kind: p.kind,
+                name: p.name,
+                enabled: p.enabled,
+                removed: p.removed,
+                status: p.status,
+                status_message: p.status_message,
+                last_error_code: p.last_error_code,
+            })
+            .collect();
 
-    let settings = state.db.load_settings()?;
-    Ok(DiagnosticsData {
-        app: app_info(&app),
-        db: DiagnosticsDb {
-            schema_version,
-            path_hint: state.db_path.display().to_string(),
-            size_bytes,
-        },
-        log_dir: state.log_dir.display().to_string(),
-        audio: DiagnosticsAudio {
-            status: match state.player.as_ref() {
-                Some(p) => match p.handle().get_state() {
-                    Ok(_) => "initialized".into(),
-                    Err(_) => "error".into(),
-                },
-                None => "not_initialized".into(),
+        let settings = db.load_settings()?;
+        // One player state read derives both the audio status and the device
+        // name, avoiding two blocking player calls.
+        let (audio_status, device_name) = match player {
+            Some(p) => match p.get_state() {
+                Ok(view) => (
+                    "initialized".into(),
+                    view.playback.output_device.map(|d| d.name),
+                ),
+                Err(_) => ("error".into(), None),
             },
-            device_id: settings.audio.output_device_id,
-            device_name: state
-                .player
-                .as_ref()
-                .and_then(|p| p.handle().get_state().ok())
-                .and_then(|view| view.playback.output_device)
-                .map(|d| d.name),
-            underrun_count: 0,
-        },
-        scan: DiagnosticsScan {
-            active,
-            last: latest_scan,
-        },
-        providers,
+            None => ("not_initialized".into(), None),
+        };
+        Ok(DiagnosticsData {
+            app: app_info(&app),
+            db: DiagnosticsDb {
+                schema_version,
+                path_hint: db_path.display().to_string(),
+                size_bytes,
+            },
+            log_dir: log_dir.display().to_string(),
+            audio: DiagnosticsAudio {
+                status: audio_status,
+                device_id: settings.audio.output_device_id,
+                device_name,
+                underrun_count: 0,
+            },
+            scan: DiagnosticsScan {
+                active,
+                last: latest_scan,
+            },
+            providers,
+        })
     })
+    .await
 }
 
 fn player_handle(state: &AppState) -> ApiResult<PlayerServiceHandle> {
@@ -261,18 +280,35 @@ fn player_handle(state: &AppState) -> ApiResult<PlayerServiceHandle> {
         .ok_or_else(|| ApiError::internal("player service is not initialized"))
 }
 
-#[tauri::command]
-fn player_get_state(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
-    player_handle(&state)?.get_state()
+/// Run a blocking operation on the async runtime's blocking pool so Tauri's
+/// main thread and async workers never block on slow commands (R-01). The
+/// closure must own everything it needs (`'static + Send`); extract owned
+/// clones from `State` before creating it.
+async fn run_blocking<T, F>(f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    match tauri::async_runtime::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::internal("blocking task failed or was cancelled")),
+    }
 }
 
 #[tauri::command]
-fn player_get_queue(state: State<'_, AppState>) -> ApiResult<QueueSnapshot> {
-    player_handle(&state)?.get_queue()
+async fn player_get_state(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.get_state()).await
 }
 
 #[tauri::command]
-fn player_load(
+async fn player_get_queue(state: State<'_, AppState>) -> ApiResult<QueueSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.get_queue()).await
+}
+
+#[tauri::command]
+async fn player_load(
     state: State<'_, AppState>,
     track_id: String,
     start_ms: Option<i64>,
@@ -285,49 +321,69 @@ fn player_load(
     if start_ms < 0 {
         return Err(ApiError::validation("startMs must be >= 0"));
     }
-    player_handle(&state)?.load(&track_id, start_ms as u64, autoplay.unwrap_or(true))
+    let handle = player_handle(&state)?;
+    let start_ms = start_ms as u64;
+    let autoplay = autoplay.unwrap_or(true);
+    run_blocking(move || handle.load(&track_id, start_ms, autoplay)).await
 }
 
 #[tauri::command]
-fn player_play(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
-    player_handle(&state)?.play()
+async fn player_play(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.play()).await
 }
 
 #[tauri::command]
-fn player_pause(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
-    player_handle(&state)?.pause()
+async fn player_pause(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.pause()).await
 }
 
 #[tauri::command]
-fn player_stop(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
-    player_handle(&state)?.stop()
+async fn player_stop(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.stop()).await
 }
 
 #[tauri::command]
-fn player_seek(state: State<'_, AppState>, position_ms: i64) -> ApiResult<PlaybackStateSnapshot> {
+async fn player_seek(
+    state: State<'_, AppState>,
+    position_ms: i64,
+) -> ApiResult<PlaybackStateSnapshot> {
     if position_ms < 0 {
         return Err(ApiError::validation("positionMs must be >= 0"));
     }
-    player_handle(&state)?.seek(position_ms as u64)
+    let handle = player_handle(&state)?;
+    let position_ms = position_ms as u64;
+    run_blocking(move || handle.seek(position_ms)).await
 }
 
 #[tauri::command]
-fn player_set_volume(state: State<'_, AppState>, volume: f64) -> ApiResult<PlaybackStateSnapshot> {
+async fn player_set_volume(
+    state: State<'_, AppState>,
+    volume: f64,
+) -> ApiResult<PlaybackStateSnapshot> {
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err(ApiError::validation(
             "volume must be a finite number in [0.0, 1.0]",
         ));
     }
-    player_handle(&state)?.set_volume(volume as f32)
+    let handle = player_handle(&state)?;
+    let volume = volume as f32;
+    run_blocking(move || handle.set_volume(volume)).await
 }
 
 #[tauri::command]
-fn player_set_muted(state: State<'_, AppState>, muted: bool) -> ApiResult<PlaybackStateSnapshot> {
-    player_handle(&state)?.set_muted(muted)
+async fn player_set_muted(
+    state: State<'_, AppState>,
+    muted: bool,
+) -> ApiResult<PlaybackStateSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.set_muted(muted)).await
 }
 
 #[tauri::command]
-fn player_set_output_device(
+async fn player_set_output_device(
     state: State<'_, AppState>,
     device_id: Option<String>,
 ) -> ApiResult<PlaybackStateSnapshot> {
@@ -338,31 +394,39 @@ fn player_set_output_device(
             ));
         }
     }
-    player_handle(&state)?.set_output_device(device_id)
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.set_output_device(device_id)).await
 }
 
 #[tauri::command]
-fn player_next(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
-    player_handle(&state)?.next()
+async fn player_next(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.next()).await
 }
 
 #[tauri::command]
-fn player_previous(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
-    player_handle(&state)?.previous()
+async fn player_previous(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.previous()).await
 }
 
 #[tauri::command]
-fn player_set_repeat(state: State<'_, AppState>, mode: RepeatMode) -> ApiResult<QueueSnapshot> {
-    player_handle(&state)?.set_repeat(mode)
+async fn player_set_repeat(
+    state: State<'_, AppState>,
+    mode: RepeatMode,
+) -> ApiResult<QueueSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.set_repeat(mode)).await
 }
 
 #[tauri::command]
-fn player_set_shuffle(state: State<'_, AppState>, shuffle: bool) -> ApiResult<QueueSnapshot> {
-    player_handle(&state)?.set_shuffle(shuffle)
+async fn player_set_shuffle(state: State<'_, AppState>, shuffle: bool) -> ApiResult<QueueSnapshot> {
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.set_shuffle(shuffle)).await
 }
 
 #[tauri::command]
-fn player_set_queue(
+async fn player_set_queue(
     state: State<'_, AppState>,
     track_ids: Vec<String>,
     context: Option<QueueContext>,
@@ -381,22 +445,27 @@ fn player_set_queue(
     }
     let start =
         u32::try_from(start).map_err(|_| ApiError::validation("startIndex is too large"))?;
-    player_handle(&state)?.set_queue(&track_ids, context, Some(start), autoplay.unwrap_or(true))
+    let handle = player_handle(&state)?;
+    let autoplay = autoplay.unwrap_or(true);
+    run_blocking(move || handle.set_queue(&track_ids, context, Some(start), autoplay)).await
 }
 
 #[tauri::command]
-fn player_list_output_devices() -> ApiResult<Vec<OutputDevice>> {
-    list_audio_output_devices()
-        .map(|devices| {
-            devices
-                .into_iter()
-                .map(|d| OutputDevice {
-                    id: Some(d.id),
-                    name: d.name,
-                })
-                .collect()
-        })
-        .map_err(|e| ApiError::new(ApiErrorCode::AudioDeviceUnavailable, format!("{e}")))
+async fn player_list_output_devices() -> ApiResult<Vec<OutputDevice>> {
+    run_blocking(|| {
+        list_audio_output_devices()
+            .map(|devices| {
+                devices
+                    .into_iter()
+                    .map(|d| OutputDevice {
+                        id: Some(d.id),
+                        name: d.name,
+                    })
+                    .collect()
+            })
+            .map_err(|e| ApiError::new(ApiErrorCode::AudioDeviceUnavailable, format!("{e}")))
+    })
+    .await
 }
 
 pub fn run() {

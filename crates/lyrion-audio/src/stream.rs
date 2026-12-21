@@ -13,8 +13,16 @@
 //! - `frames_rendered` (clock) only advances for actual PCM frames popped from
 //!   the ring; underrun/silence frames are zero-filled and counted separately;
 //! - R1 epoch handoff: a new `(epoch, Consumer)` is received through a bounded
-//!   preallocated channel; the old consumer is returned to the control thread
-//!   through another bounded channel and only dropped there.
+//!   preallocated SPSC ring (`HeapRb`); the old consumer is returned to the
+//!   control thread through another bounded preallocated SPSC ring plus a
+//!   fixed-size overflow area. The callback never drops a `Consumer` on any
+//!   path: if both the retired ring and the overflow area are full, the
+//!   callback keeps the old consumer and defers adopting the new one
+//!   (`held_new`), outputting silence (no old PCM can mix into the new epoch)
+//!   until the control thread drains retired consumers. Remaining consumers
+//!   are released by the control thread, or on explicit stream teardown
+//!   (`CallbackState::drop` hands them to the retired ring; the ring is then
+//!   dropped on the control thread).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -24,8 +32,8 @@ use cpal::{
     BufferSize, Device, ErrorKind as CpalErrorKind, FromSample, OutputCallbackInfo, Sample,
     SampleFormat, SizedSample, Stream, StreamConfig,
 };
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::clock::{ema_latency_us, latency_sample_from_duration_ms, ClockModel};
 use crate::error::AudioError;
@@ -36,10 +44,20 @@ use crate::ring::RingConsumer;
 pub const CALLBACK_CHUNK_FRAMES: usize = 1024;
 /// Volume ramp duration (linear per-frame ramp to target gain).
 pub const VOLUME_RAMP_MS: f32 = 10.0;
-/// Number of pending consumer publications buffered before the callback drains.
-const PENDING_CONSUMER_CAPACITY: usize = 16;
-/// Number of retired consumers buffered for the control thread.
-const RETIRED_CONSUMER_CAPACITY: usize = 64;
+/// Pending consumers control -> callback (preallocated SPSC ring capacity).
+pub(crate) const PENDING_CONSUMER_CAPACITY: usize = 32;
+/// Retired consumers callback -> control (preallocated SPSC ring capacity).
+/// Large enough to hold every consumer the callback can own at teardown plus
+/// queued retirees (`RETIRED_OVERFLOW_CAPACITY + 2`) without dropping.
+pub(crate) const RETIRED_CONSUMER_CAPACITY: usize = 128;
+/// Fixed parking area in `CallbackState` used when the retired ring is full.
+/// One consumer can be retired per adopted pending consumer; a callback adopts
+/// at most `PENDING_CONSUMER_CAPACITY` pending consumers, so this capacity is
+/// sufficient even if the retired ring starts full.
+pub(crate) const RETIRED_OVERFLOW_CAPACITY: usize = PENDING_CONSUMER_CAPACITY + 2;
+
+/// A pending consumer publication: `(epoch, consumer)`.
+pub(crate) type PendingConsumer = (u64, RingConsumer);
 
 pub(crate) const ERR_NONE: u8 = 0;
 pub(crate) const ERR_DEVICE_CHANGED: u8 = 1;
@@ -201,12 +219,23 @@ impl StreamShared {
 }
 
 /// Callback-owned state. All buffers are allocated when the stream is built;
-/// the callback itself never resizes or allocates.
+/// the callback itself never resizes, allocates, frees, blocks or logs.
+///
+/// Ownership invariant: the callback holds every `RingConsumer` it receives
+/// until it is moved either into `retired_prod` (preallocated SPSC ring,
+/// drained and dropped by the control thread) or into `retired_overflow`.
+/// There is no `drop` of a `RingConsumer` on any callback path.
 pub(crate) struct CallbackState {
-    pending_rx: Receiver<(u64, RingConsumer)>,
-    retired_tx: Sender<RingConsumer>,
-    consumer: Option<(u64, RingConsumer)>,
-    retired_overflow: [Option<RingConsumer>; 4],
+    pending_cons: HeapCons<PendingConsumer>,
+    retired_prod: HeapProd<RingConsumer>,
+    consumer: Option<PendingConsumer>,
+    /// A consumer already popped from `pending_cons` that could not be adopted
+    /// yet because the old consumer could not be retired (retired ring and
+    /// overflow area both full). Capacity is one; while occupied the callback
+    /// does not pop further pending consumers. Output stays silent (epoch
+    /// isolation) until the control thread frees retired capacity.
+    held_new: Option<PendingConsumer>,
+    retired_overflow: [Option<RingConsumer>; RETIRED_OVERFLOW_CAPACITY],
     local_epoch: u64,
     gain: f32,
     scratch: Vec<f32>,
@@ -214,15 +243,16 @@ pub(crate) struct CallbackState {
 
 impl CallbackState {
     pub fn new(
-        pending_rx: Receiver<(u64, RingConsumer)>,
-        retired_tx: Sender<RingConsumer>,
+        pending_cons: HeapCons<PendingConsumer>,
+        retired_prod: HeapProd<RingConsumer>,
         initial_gain: f32,
     ) -> Self {
         Self {
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             consumer: None,
-            retired_overflow: [None, None, None, None],
+            held_new: None,
+            retired_overflow: std::array::from_fn(|_| None),
             local_epoch: 0,
             gain: if initial_gain.is_finite() {
                 initial_gain.clamp(0.0, 1.0)
@@ -233,42 +263,90 @@ impl CallbackState {
         }
     }
 
-    fn retire_consumer(&mut self, old: RingConsumer) {
-        match self.retired_tx.try_send(old) {
-            Ok(()) => {}
-            Err(TrySendError::Full(old)) => {
-                for slot in self.retired_overflow.iter_mut() {
-                    if slot.is_none() {
-                        *slot = Some(old);
-                        return;
-                    }
-                }
-                // Defensive last resort (unreachable while control drains):
-                // dropping here may deallocate only if the decoder already
-                // dropped its producer, so keep the callback contract by never
-                // relying on this path in normal operation.
-                drop(old);
+    fn overflow_has_free(&self) -> bool {
+        self.retired_overflow.iter().any(Option::is_none)
+    }
+
+    fn park_overflow(&mut self, old: RingConsumer) -> Result<(), RingConsumer> {
+        for slot in self.retired_overflow.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(old);
+                return Ok(());
             }
-            Err(TrySendError::Disconnected(old)) => {
-                // Control side is gone (stream teardown).
-                drop(old);
+        }
+        Err(old)
+    }
+
+    /// Hand `old` to the control thread. Non-blocking, allocation-free and
+    /// drop-free: on failure the caller still owns `old` and must restore or
+    /// keep it (see `adopt_pending`).
+    fn try_retire(&mut self, old: RingConsumer) -> Result<(), RingConsumer> {
+        match self.retired_prod.try_push(old) {
+            Ok(()) => Ok(()),
+            Err(old) => self.park_overflow(old),
+        }
+    }
+
+    /// Move parked consumers into the retired ring as space becomes available.
+    /// On a full ring the item is restored to its own slot and draining stops;
+    /// no item is ever dropped here.
+    fn drain_overflow(&mut self) {
+        for slot in self.retired_overflow.iter_mut() {
+            let Some(old) = slot.take() else {
+                continue;
+            };
+            match self.retired_prod.try_push(old) {
+                Ok(()) => {}
+                Err(old) => {
+                    *slot = Some(old);
+                    break;
+                }
             }
         }
     }
 
-    fn drain_overflow(&mut self) {
-        for slot in self.retired_overflow.iter_mut() {
-            if let Some(old) = slot.take() {
-                match self.retired_tx.try_send(old) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(old)) | Err(TrySendError::Disconnected(old)) => {
-                        if self.retired_overflow[0].is_none() {
-                            self.retired_overflow[0] = Some(old);
-                        }
-                        break;
-                    }
+    /// Adopt pending consumers for newer epochs. Every old consumer is moved
+    /// into the retired ring or the overflow area; if neither has room the old
+    /// consumer is restored to `self.consumer` and the new consumer stays in
+    /// `held_new` (nothing is dropped, nothing blocks, and the old epoch is
+    /// never consumed once `current_epoch` advanced because the consumer epoch
+    /// no longer matches).
+    fn adopt_pending(&mut self, shared: &StreamShared) {
+        self.drain_overflow();
+        let mut adopts = 0usize;
+        while adopts < PENDING_CONSUMER_CAPACITY {
+            if self.held_new.is_none() {
+                // Do not pop a new consumer unless an old one (if any) can be
+                // parked even if the retired ring is currently full.
+                if self.consumer.is_some()
+                    && !self.overflow_has_free()
+                    && self.retired_prod.is_full()
+                {
+                    break;
+                }
+                match self.pending_cons.try_pop() {
+                    Some(item) => self.held_new = Some(item),
+                    None => break,
                 }
             }
+            if self.held_new.is_none() {
+                break;
+            }
+            if let Some((old_epoch, old)) = self.consumer.take() {
+                if let Err(old) = self.try_retire(old) {
+                    // No storage for the old consumer this callback: keep it
+                    // active (output stays silent because the epoch no longer
+                    // matches) and retain the new consumer for the next call.
+                    self.consumer = Some((old_epoch, old));
+                    break;
+                }
+            }
+            let Some((epoch, consumer)) = self.held_new.take() else {
+                break;
+            };
+            self.consumer = Some((epoch, consumer));
+            shared.adopted_epoch.fetch_max(epoch, Ordering::Release);
+            adopts += 1;
         }
     }
 
@@ -325,22 +403,9 @@ impl CallbackState {
             shared.consumer_epoch.store(epoch, Ordering::Release);
         }
 
-        // Adopt any newly published R1 consumer(s). Bounded loop: at most the
-        // preallocated channel capacity.
-        let mut adopts = 0usize;
-        while adopts < PENDING_CONSUMER_CAPACITY {
-            match self.pending_rx.try_recv() {
-                Ok((e, consumer)) => {
-                    if let Some((_, old)) = self.consumer.replace((e, consumer)) {
-                        self.retire_consumer(old);
-                    }
-                    shared.adopted_epoch.fetch_max(e, Ordering::Release);
-                    adopts += 1;
-                }
-                Err(_) => break,
-            }
-        }
-        self.drain_overflow();
+        // Adopt any newly published R1 consumer(s). Bounded, allocation-free,
+        // drop-free; see `adopt_pending`.
+        self.adopt_pending(shared);
 
         let enabled = shared.output_enabled.load(Ordering::Acquire) == 1;
         let ready = shared.ready_epoch.load(Ordering::Acquire) == epoch;
@@ -429,6 +494,32 @@ impl CallbackState {
     }
 }
 
+impl Drop for CallbackState {
+    fn drop(&mut self) {
+        // Explicit teardown path only: CPAL drops the data callback closure on
+        // its worker thread after the audio loop has exited (the control
+        // thread joins that worker inside `Stream::drop`), and tests drop it
+        // on the test thread. This is never executed inside the real-time
+        // callback. Hand remaining consumers to the control thread through
+        // the preallocated retired ring; the ring is drained/dropped by the
+        // control thread. Capacity is sized so this succeeds after the control
+        // thread has drained retired consumers before closing the stream; if
+        // it is ever full, the remainder is released here on the teardown
+        // thread (never in the callback).
+        if let Some((_, consumer)) = self.consumer.take() {
+            let _ = self.retired_prod.try_push(consumer);
+        }
+        if let Some((_, consumer)) = self.held_new.take() {
+            let _ = self.retired_prod.try_push(consumer);
+        }
+        for slot in self.retired_overflow.iter_mut() {
+            if let Some(consumer) = slot.take() {
+                let _ = self.retired_prod.try_push(consumer);
+            }
+        }
+    }
+}
+
 /// Description of the opened output stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutputInfo {
@@ -443,16 +534,32 @@ pub(crate) struct OutputInfo {
 /// state machine deterministically without audio hardware.
 pub(crate) trait OutputBackend: Send {
     fn info(&self) -> OutputInfo;
-    fn publish_consumer(&self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer>;
-    fn drain_retired(&self, out: &mut Vec<RingConsumer>);
+    fn publish_consumer(&mut self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer>;
+    fn drain_retired(&mut self, out: &mut Vec<RingConsumer>);
     fn close(self: Box<Self>);
 }
 
 pub(crate) struct RealBackend {
+    /// Dropped first on the control thread: CPAL stops the worker thread and
+    /// drops the callback closure (which hands any remaining consumers to the
+    /// retired ring in `CallbackState::drop`).
     _stream: Stream,
     info: OutputInfo,
-    pending_tx: Sender<(u64, RingConsumer)>,
-    retired_rx: Receiver<RingConsumer>,
+    pending_prod: HeapProd<PendingConsumer>,
+    /// Dropped last on the control thread, releasing any consumers queued by
+    /// the callback or handed over during callback teardown.
+    retired_cons: HeapCons<RingConsumer>,
+}
+
+impl Drop for RealBackend {
+    fn drop(&mut self) {
+        // Runs on the control thread before the fields drop. Release consumers
+        // already queued by the callback so the retired ring has room for the
+        // consumers handed over during `CallbackState::drop` (stream teardown).
+        while let Some(consumer) = self.retired_cons.try_pop() {
+            drop(consumer);
+        }
+    }
 }
 
 impl OutputBackend for RealBackend {
@@ -460,16 +567,15 @@ impl OutputBackend for RealBackend {
         self.info.clone()
     }
 
-    fn publish_consumer(&self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
-        match self.pending_tx.try_send((epoch, consumer)) {
+    fn publish_consumer(&mut self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
+        match self.pending_prod.try_push((epoch, consumer)) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full((_, consumer))) => Err(consumer),
-            Err(TrySendError::Disconnected((_, consumer))) => Err(consumer),
+            Err((_, consumer)) => Err(consumer),
         }
     }
 
-    fn drain_retired(&self, out: &mut Vec<RingConsumer>) {
-        while let Ok(consumer) = self.retired_rx.try_recv() {
+    fn drain_retired(&mut self, out: &mut Vec<RingConsumer>) {
+        while let Some(consumer) = self.retired_cons.try_pop() {
             out.push(consumer);
         }
     }
@@ -633,8 +739,8 @@ fn build_typed_stream<T>(
     device: &Device,
     config: &StreamConfig,
     shared: &Arc<StreamShared>,
-    pending_rx: Receiver<(u64, RingConsumer)>,
-    retired_tx: Sender<RingConsumer>,
+    pending_cons: HeapCons<PendingConsumer>,
+    retired_prod: HeapProd<RingConsumer>,
     initial_gain: f32,
 ) -> Result<Stream, cpal::Error>
 where
@@ -642,7 +748,7 @@ where
 {
     let channels = config.channels as usize;
     let sample_rate = config.sample_rate;
-    let mut state = CallbackState::new(pending_rx, retired_tx, initial_gain);
+    let mut state = CallbackState::new(pending_cons, retired_prod, initial_gain);
     let data_shared = Arc::clone(shared);
     let error_shared = Arc::clone(shared);
     let stream_config = *config;
@@ -682,8 +788,10 @@ pub(crate) fn open_real_backend(
         shared.volume()
     };
 
-    let (pending_tx, pending_rx) = bounded::<(u64, RingConsumer)>(PENDING_CONSUMER_CAPACITY);
-    let (retired_tx, retired_rx) = bounded::<RingConsumer>(RETIRED_CONSUMER_CAPACITY);
+    let pending_ring = HeapRb::<PendingConsumer>::new(PENDING_CONSUMER_CAPACITY);
+    let (pending_prod, pending_cons) = pending_ring.split();
+    let retired_ring = HeapRb::<RingConsumer>::new(RETIRED_CONSUMER_CAPACITY);
+    let (retired_prod, retired_cons) = retired_ring.split();
     let open_error = |e: cpal::Error| {
         AudioError::device_unavailable(format!(
             "failed to open output stream on '{}' ({sample_rate} Hz, {channels} ch, {sample_format:?}): {e}",
@@ -695,8 +803,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -704,8 +812,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -713,8 +821,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -722,8 +830,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -731,8 +839,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -740,8 +848,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -749,8 +857,8 @@ pub(crate) fn open_real_backend(
             &device,
             &config,
             &shared,
-            pending_rx,
-            retired_tx,
+            pending_cons,
+            retired_prod,
             initial_gain,
         )
         .map_err(open_error)?,
@@ -766,8 +874,8 @@ pub(crate) fn open_real_backend(
     Ok(Box::new(RealBackend {
         _stream: stream,
         info,
-        pending_tx,
-        retired_rx,
+        pending_prod,
+        retired_cons,
     }))
 }
 
@@ -777,7 +885,6 @@ mod tests {
     use crate::ring::create_stereo_ring;
     use cpal::{OutputStreamTimestamp, StreamInstant};
     use lyrion_core::ApiErrorCode;
-    use ringbuf::traits::Producer;
 
     fn info_zero() -> OutputCallbackInfo {
         OutputCallbackInfo::new(OutputStreamTimestamp {
@@ -797,25 +904,29 @@ mod tests {
         shared: Arc<StreamShared>,
         state: CallbackState,
         producer: crate::ring::RingProducer,
-        pending_tx: Sender<(u64, RingConsumer)>,
-        retired_rx: Receiver<RingConsumer>,
+        pending_prod: HeapProd<PendingConsumer>,
+        retired_cons: HeapCons<RingConsumer>,
+        rate: u32,
     }
 
     fn rig(rate: u32, epoch: u64, volume: f32) -> Rig {
         let ring = create_stereo_ring(rate);
-        let (pending_tx, pending_rx) = bounded(16);
-        let (retired_tx, retired_rx) = bounded(64);
+        let pending_ring = HeapRb::<PendingConsumer>::new(PENDING_CONSUMER_CAPACITY);
+        let (mut pending_prod, pending_cons) = pending_ring.split();
+        let retired_ring = HeapRb::<RingConsumer>::new(RETIRED_CONSUMER_CAPACITY);
+        let (retired_prod, retired_cons) = retired_ring.split();
         let shared = Arc::new(StreamShared::new(volume, false));
         shared.current_epoch.store(epoch, Ordering::Release);
         shared.ready_epoch.store(epoch, Ordering::Release);
         shared.output_enabled.store(1, Ordering::Release);
-        pending_tx.try_send((epoch, ring.consumer)).unwrap();
+        assert!(pending_prod.try_push((epoch, ring.consumer)).is_ok());
         Rig {
             shared,
-            state: CallbackState::new(pending_rx, retired_tx, volume),
+            state: CallbackState::new(pending_cons, retired_prod, volume),
             producer: ring.producer,
-            pending_tx,
-            retired_rx,
+            pending_prod,
+            retired_cons,
+            rate,
         }
     }
 
@@ -827,6 +938,30 @@ mod tests {
         }
         let written = producer.push_slice(&data);
         assert_eq!(written, data.len());
+    }
+
+    /// Create a filled ring for `epoch`, publish it through the pending ring,
+    /// and keep the producer alive in `rig.producer`.
+    fn publish_filled(rig: &mut Rig, epoch: u64, frames: usize, value: f32) -> bool {
+        let mut ring = create_stereo_ring(rig.rate);
+        if frames > 0 {
+            fill(&mut ring.producer, frames, value, value);
+        }
+        if rig.pending_prod.try_push((epoch, ring.consumer)).is_err() {
+            return false;
+        }
+        rig.producer = ring.producer;
+        rig.shared.current_epoch.store(epoch, Ordering::Release);
+        rig.shared.ready_epoch.store(epoch, Ordering::Release);
+        true
+    }
+
+    fn drain_retired(rig: &mut Rig) -> Vec<RingConsumer> {
+        let mut out = Vec::new();
+        while let Some(consumer) = rig.retired_cons.try_pop() {
+            out.push(consumer);
+        }
+        out
     }
 
     #[test]
@@ -972,7 +1107,7 @@ mod tests {
         // Epoch 2 published while epoch 1 still has buffered data.
         r.shared.current_epoch.store(2, Ordering::Release);
         r.shared.ready_epoch.store(2, Ordering::Release);
-        r.pending_tx.try_send((2, old_ring.consumer)).unwrap();
+        assert!(r.pending_prod.try_push((2, old_ring.consumer)).is_ok());
         let mut out = vec![0.0f32; 500 * 2];
         r.state
             .callback(&mut out, &info_zero(), &r.shared, 2, 48_000);
@@ -983,7 +1118,7 @@ mod tests {
         // Every frame comes from the new ring (all -1.0), never old +1.0.
         assert!(out.iter().all(|v| (*v + 1.0).abs() < 1e-5));
         // Old consumer is retired to the control thread; exactly one there.
-        let retired: Vec<_> = r.retired_rx.try_iter().collect();
+        let retired = drain_retired(&mut r);
         assert_eq!(retired.len(), 1);
 
         // Epoch 3 announced before its consumer is published -> silence.
@@ -1055,5 +1190,216 @@ mod tests {
         assert_eq!(shared.stream_error_count.load(Ordering::Relaxed), 2);
         assert_eq!(shared.take_stream_error_code(), ERR_DEVICE_NOT_AVAILABLE);
         assert_eq!(shared.take_stream_error_code(), ERR_NONE);
+    }
+
+    #[test]
+    fn retired_full_parks_in_overflow_and_drains_without_loss() {
+        let mut r = rig(8_000, 1, 1.0);
+        // Adopt the initial epoch-1 consumer so the pending ring starts empty.
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        let mut epoch = 1u64;
+        // Four batches of PENDING_CONSUMER_CAPACITY epochs fill the retired
+        // ring exactly to capacity (128 retired, current epoch 129).
+        for _ in 0..4 {
+            for _ in 0..PENDING_CONSUMER_CAPACITY {
+                epoch += 1;
+                assert!(publish_filled(&mut r, epoch, 64, 0.1));
+            }
+            let mut out = vec![0.0f32; 32 * 2];
+            r.state
+                .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        }
+        assert_eq!(epoch, 129);
+        assert_eq!(r.retired_cons.occupied_len(), RETIRED_CONSUMER_CAPACITY);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 129);
+
+        // Next epoch: retired ring is full, so old epoch 129's consumer is
+        // parked in the fixed overflow area and epoch 130 is adopted.
+        epoch += 1;
+        assert!(publish_filled(&mut r, epoch, 64, 0.2));
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 130);
+        assert_eq!(r.retired_cons.occupied_len(), RETIRED_CONSUMER_CAPACITY);
+
+        // Control drains the retired ring; the next callback flushes the
+        // parked consumer into the retired ring (not dropped in callback).
+        let drained = drain_retired(&mut r);
+        assert_eq!(drained.len(), RETIRED_CONSUMER_CAPACITY);
+        drop(drained);
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        let flushed = drain_retired(&mut r);
+        assert_eq!(
+            flushed.len(),
+            1,
+            "overflow consumer must be handed to the control thread, not dropped"
+        );
+        drop(flushed);
+        assert_eq!(r.retired_cons.occupied_len(), 0);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 130);
+    }
+
+    #[test]
+    fn overflow_full_defers_adoption_without_drop_and_isolates_epochs() {
+        let mut r = rig(8_000, 1, 1.0);
+        // Adopt the initial epoch-1 consumer so the pending ring starts empty.
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        let mut epoch = 1u64;
+        for _ in 0..4 {
+            for _ in 0..PENDING_CONSUMER_CAPACITY {
+                epoch += 1;
+                assert!(publish_filled(&mut r, epoch, 64, 0.1));
+            }
+            let mut out = vec![0.0f32; 32 * 2];
+            r.state
+                .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        }
+        assert_eq!(epoch, 129);
+        assert_eq!(r.retired_cons.occupied_len(), RETIRED_CONSUMER_CAPACITY);
+
+        // Batch A (epochs 130..=161): retired ring full; all 32 old consumers
+        // are parked in overflow (capacity 34).
+        for _ in 0..PENDING_CONSUMER_CAPACITY {
+            epoch += 1;
+            assert!(publish_filled(&mut r, epoch, 64, 0.1));
+        }
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert_eq!(epoch, 161);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 161);
+
+        // Batch B (epochs 162..=193): only 2 more old consumers fit in the
+        // overflow area; the callback then stops adopting, leaving the rest in
+        // the pending ring (nothing dropped, nothing blocking).
+        for _ in 0..PENDING_CONSUMER_CAPACITY {
+            epoch += 1;
+            assert!(publish_filled(&mut r, epoch, 64, 0.75));
+        }
+        assert_eq!(epoch, 193);
+        let rendered_before = r.shared.clock.frames_rendered();
+        let mut out = vec![7.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        // Consumer epoch (163) != current_epoch (193): silence, no old PCM leak.
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 163);
+        assert_eq!(r.shared.clock.frames_rendered(), rendered_before);
+        assert_eq!(r.retired_cons.occupied_len(), RETIRED_CONSUMER_CAPACITY);
+
+        // A second callback while still blocked cannot progress, and still
+        // does not drop or panic.
+        let mut out = vec![7.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 163);
+
+        // Control drains retired consumers (non-RT); the next callback flushes
+        // the overflow and adopts all pending consumers up to epoch 193.
+        let mut total_retired = drain_retired(&mut r).len();
+        assert_eq!(total_retired, RETIRED_CONSUMER_CAPACITY);
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 193);
+        // New epoch's PCM (0.75) is emitted; no old-epoch PCM is mixed in.
+        assert!(out.iter().all(|v| (*v - 0.75).abs() < 1e-5));
+        total_retired += drain_retired(&mut r).len();
+        // 1 initial + 192 new consumers = 193; 1 remains active in the callback,
+        // the other 192 were handed to the control thread.
+        assert_eq!(total_retired, 192);
+        assert_eq!(r.pending_prod.occupied_len(), 0);
+    }
+
+    #[test]
+    fn pending_ring_full_rejects_publish_without_corruption() {
+        let mut r = rig(8_000, 1, 1.0);
+        // Adopt the initial epoch-1 consumer so the pending ring starts empty.
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        let mut epoch = 1u64;
+        for _ in 0..PENDING_CONSUMER_CAPACITY {
+            epoch += 1;
+            assert!(publish_filled(&mut r, epoch, 64, 0.25));
+        }
+        assert_eq!(r.pending_prod.occupied_len(), PENDING_CONSUMER_CAPACITY);
+        // Pending ring full: publish is rejected; the consumer is returned to
+        // the control side (dropped on the test/control thread, not callback).
+        let ring = create_stereo_ring(8_000);
+        assert!(r.pending_prod.try_push((epoch + 1, ring.consumer)).is_err());
+        drop(ring.producer);
+
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), epoch);
+        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-5));
+        assert_eq!(r.pending_prod.occupied_len(), 0);
+        let retired = drain_retired(&mut r);
+        assert_eq!(retired.len(), PENDING_CONSUMER_CAPACITY);
+    }
+
+    #[test]
+    fn callback_state_drop_hands_remaining_consumers_to_retired_ring() {
+        let mut r = rig(8_000, 1, 1.0);
+        // Adopt the initial epoch-1 consumer so the pending ring starts empty.
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        let mut epoch = 1u64;
+        // Fill retired ring (128) + overflow (32): batches 1..=5 leave current
+        // epoch 161 and overflow holding epochs 129..=160.
+        for _ in 0..5 {
+            for _ in 0..PENDING_CONSUMER_CAPACITY {
+                epoch += 1;
+                assert!(publish_filled(&mut r, epoch, 64, 0.1));
+            }
+            let mut out = vec![0.0f32; 32 * 2];
+            r.state
+                .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        }
+        // Batch 6: overflow takes 2 more (161, 162), adopts epoch 163 and
+        // leaves 30 consumers in the pending ring (164..=193).
+        for _ in 0..PENDING_CONSUMER_CAPACITY {
+            epoch += 1;
+            assert!(publish_filled(&mut r, epoch, 64, 0.1));
+        }
+        let mut out = vec![0.0f32; 32 * 2];
+        r.state
+            .callback(&mut out, &info_zero(), &r.shared, 2, 8_000);
+        assert_eq!(epoch, 193);
+        assert_eq!(r.shared.adopted_epoch.load(Ordering::Acquire), 163);
+        assert_eq!(r.retired_cons.occupied_len(), RETIRED_CONSUMER_CAPACITY);
+        assert_eq!(r.pending_prod.occupied_len(), 30);
+
+        // Control drains retired first (as engine close_backend does), then
+        // CallbackState is dropped (explicit teardown path, not callback).
+        let drained = drain_retired(&mut r);
+        assert_eq!(drained.len(), RETIRED_CONSUMER_CAPACITY);
+        drop(drained);
+        let Rig {
+            shared: _,
+            state,
+            producer: _producer,
+            pending_prod,
+            retired_cons,
+            rate: _,
+        } = r;
+        drop(state);
+        // Drop handed current (163) + 34 overflow consumers to the retired ring.
+        assert_eq!(retired_cons.occupied_len(), 35);
+        assert_eq!(pending_prod.occupied_len(), 30);
+        // Control-thread drops release the remaining consumers/rings.
+        drop(retired_cons);
+        drop(pending_prod);
     }
 }

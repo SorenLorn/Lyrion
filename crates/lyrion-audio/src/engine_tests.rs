@@ -5,28 +5,32 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::{OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use lyrion_core::{ApiErrorCode, PlaybackStatus};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use super::*;
 use crate::ring::RingConsumer;
 use crate::stream::{
     CallbackState, OutputBackend, OutputInfo, StreamShared, ERR_DEVICE_NOT_AVAILABLE,
+    PENDING_CONSUMER_CAPACITY, RETIRED_CONSUMER_CAPACITY,
 };
 use crate::test_support::{temp_wav_path, write_sine_wav};
 
 struct FakePump {
     shared: Arc<StreamShared>,
     info: OutputInfo,
-    pending_tx: Sender<(u64, RingConsumer)>,
-    retired_rx: Receiver<RingConsumer>,
+    pending_prod: HeapProd<(u64, RingConsumer)>,
+    retired_cons: HeapCons<RingConsumer>,
     state: CallbackState,
 }
 
 impl FakePump {
     fn new(shared: Arc<StreamShared>, info: OutputInfo) -> Self {
-        let (pending_tx, pending_rx) = bounded(16);
-        let (retired_tx, retired_rx) = bounded(64);
+        let pending_ring = HeapRb::<(u64, RingConsumer)>::new(PENDING_CONSUMER_CAPACITY);
+        let (pending_prod, pending_cons) = pending_ring.split();
+        let retired_ring = HeapRb::<RingConsumer>::new(RETIRED_CONSUMER_CAPACITY);
+        let (retired_prod, retired_cons) = retired_ring.split();
         let initial_gain = if shared.muted.load(Ordering::Relaxed) {
             0.0
         } else {
@@ -35,9 +39,9 @@ impl FakePump {
         Self {
             shared,
             info,
-            pending_tx,
-            retired_rx,
-            state: CallbackState::new(pending_rx, retired_tx, initial_gain),
+            pending_prod,
+            retired_cons,
+            state: CallbackState::new(pending_cons, retired_prod, initial_gain),
         }
     }
 
@@ -58,16 +62,17 @@ impl FakePump {
         out
     }
 
-    fn publish(&self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
-        match self.pending_tx.try_send((epoch, consumer)) {
+    fn publish(&mut self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
+        match self.pending_prod.try_push((epoch, consumer)) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full((_, consumer)))
-            | Err(TrySendError::Disconnected((_, consumer))) => Err(consumer),
+            Err((_, consumer)) => Err(consumer),
         }
     }
 
-    fn drain_retired(&self, out: &mut Vec<RingConsumer>) {
-        out.extend(self.retired_rx.try_iter());
+    fn drain_retired(&mut self, out: &mut Vec<RingConsumer>) {
+        while let Some(consumer) = self.retired_cons.try_pop() {
+            out.push(consumer);
+        }
     }
 }
 
@@ -81,11 +86,11 @@ impl OutputBackend for FakeBackend {
         self.pump.lock().unwrap().info.clone()
     }
 
-    fn publish_consumer(&self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
+    fn publish_consumer(&mut self, epoch: u64, consumer: RingConsumer) -> Result<(), RingConsumer> {
         self.pump.lock().unwrap().publish(epoch, consumer)
     }
 
-    fn drain_retired(&self, out: &mut Vec<RingConsumer>) {
+    fn drain_retired(&mut self, out: &mut Vec<RingConsumer>) {
         self.pump.lock().unwrap().drain_retired(out);
     }
 
@@ -965,4 +970,121 @@ fn mono_output_device_uses_downmix_and_zero_channels_are_safe() {
         handle.snapshot().status == PlaybackStatus::Ended
     }));
     engine.shutdown();
+}
+
+#[test]
+fn rapid_many_seeks_with_concurrent_pumping_preserve_latest_epoch() {
+    let wav = TempWav::sine(48_000, 2, 440.0, 0.5, 30.0);
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+    load_file(&handle, &wav.path(), true).unwrap();
+    assert!(wait_pumping(&factory, 5000, 512, || {
+        handle.snapshot().status == PlaybackStatus::Playing
+    }));
+
+    // Continuously pump the fake output callback from another thread so the
+    // control thread's consumer publications are drained while seeks arrive.
+    let stop_pump = Arc::new(AtomicBool::new(false));
+    let pump_thread = {
+        let factory = Arc::clone(&factory);
+        let stop = Arc::clone(&stop_pump);
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = factory.pump_latest(512);
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+
+    let start_epoch = handle.snapshot().epoch;
+    let seeks = 80u64;
+    for i in 0..seeks {
+        let pos = (i * 137) % 25_000;
+        handle
+            .seek(pos)
+            .unwrap_or_else(|e| panic!("seek {i} failed: {e}"));
+    }
+    let expected_epoch = start_epoch + seeks;
+    assert!(wait_until(8000, || {
+        let s = handle.snapshot();
+        s.status == PlaybackStatus::Playing && s.epoch == expected_epoch
+    }));
+    stop_pump.store(true, Ordering::Relaxed);
+    pump_thread.join().expect("pump thread");
+
+    let snap = handle.snapshot();
+    assert_eq!(snap.epoch, expected_epoch);
+    assert_eq!(snap.status, PlaybackStatus::Playing);
+    let diag = handle.diagnostics();
+    assert_eq!(diag.stream_error_count, 0);
+    assert_eq!(diag.internal_warning_count, 0);
+    assert_eq!(diag.detached_decoders, 0);
+    let events = drain_events(&engine);
+    assert!(
+        !events.iter().any(|e| matches!(e, AudioEvent::Error(_))),
+        "unexpected error event during rapid seeks"
+    );
+
+    handle.stop().unwrap();
+    assert!(wait_until(2000, || factory
+        .closed_count
+        .load(Ordering::SeqCst)
+        >= 1));
+    engine.shutdown();
+}
+
+#[test]
+fn mixed_load_seek_pause_stop_cycles_release_all_resources() {
+    let wav = TempWav::sine(44_100, 2, 440.0, 0.5, 2.0);
+    let factory = FakeFactory::new();
+    let engine = start_engine(&factory, test_options());
+    let handle = engine.handle();
+
+    let cycles = 6usize;
+    for cycle in 0..cycles {
+        let autoplay = cycle % 2 == 0;
+        load_file(&handle, &wav.path(), autoplay).unwrap();
+        let expected = if autoplay {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Ready
+        };
+        assert!(wait_pumping(&factory, 5000, 512, || {
+            handle.snapshot().status == expected
+        }));
+        if !autoplay {
+            handle.play().unwrap();
+            assert_eq!(handle.snapshot().status, PlaybackStatus::Playing);
+        }
+        factory.pump_latest(2_000);
+
+        let pos = 200 + cycle as u64 * 100;
+        handle.seek(pos).unwrap();
+        assert!(wait_pumping(&factory, 5000, 512, || {
+            handle.snapshot().status == PlaybackStatus::Playing
+        }));
+        factory.pump_latest(1_000);
+
+        handle.pause().unwrap();
+        assert_eq!(handle.snapshot().status, PlaybackStatus::Paused);
+        factory.pump_latest(512);
+        handle.stop().unwrap();
+        assert_eq!(handle.snapshot().status, PlaybackStatus::Stopped);
+        assert!(
+            wait_until(2000, || factory.closed_count.load(Ordering::SeqCst) > cycle),
+            "stream was not closed after stop in cycle {cycle}"
+        );
+    }
+
+    let events = drain_events(&engine);
+    assert!(
+        !events.iter().any(|e| matches!(e, AudioEvent::Error(_))),
+        "unexpected error event during mixed cycles"
+    );
+    let diag = handle.diagnostics();
+    assert_eq!(diag.detached_decoders, 0);
+    assert_eq!(diag.internal_warning_count, 0);
+    engine.shutdown();
+    assert_eq!(factory.closed_count.load(Ordering::SeqCst), cycles);
 }

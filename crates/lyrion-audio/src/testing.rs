@@ -7,20 +7,24 @@ use std::sync::Arc;
 use cpal::{
     FromSample, OutputCallbackInfo, OutputStreamTimestamp, Sample, SizedSample, StreamInstant,
 };
-use crossbeam_channel::{bounded, Receiver, Sender};
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::ring::{create_stereo_ring, RingConsumer, RingProducer};
-use crate::stream::{CallbackState, StreamShared};
+use crate::stream::{
+    CallbackState, StreamShared, PENDING_CONSUMER_CAPACITY, RETIRED_CONSUMER_CAPACITY,
+    RETIRED_OVERFLOW_CAPACITY,
+};
 
 /// Drives the exact production `CallbackState::callback` path against a
-/// preallocated ring buffer for allocation/latency/behavior tests.
+/// preallocated ring buffer for allocation/deallocation, lifecycle, stress and
+/// behavior tests.
 pub struct CallbackProbe {
     shared: Arc<StreamShared>,
     state: CallbackState,
     producer: RingProducer,
-    pending_tx: Sender<(u64, RingConsumer)>,
-    retired_rx: Receiver<RingConsumer>,
+    pending_prod: HeapProd<(u64, RingConsumer)>,
+    retired_cons: HeapCons<RingConsumer>,
     sample_rate: u32,
     channels: usize,
 }
@@ -28,21 +32,23 @@ pub struct CallbackProbe {
 impl CallbackProbe {
     pub fn new(sample_rate: u32, channels: usize, volume: f32, prefill_frames: usize) -> Self {
         let ring = create_stereo_ring(sample_rate);
-        let (pending_tx, pending_rx) = bounded(16);
-        let (retired_tx, retired_rx) = bounded(64);
+        let pending_ring = HeapRb::<(u64, RingConsumer)>::new(PENDING_CONSUMER_CAPACITY);
+        let (mut pending_prod, pending_cons) = pending_ring.split();
+        let retired_ring = HeapRb::<RingConsumer>::new(RETIRED_CONSUMER_CAPACITY);
+        let (retired_prod, retired_cons) = retired_ring.split();
         let shared = Arc::new(StreamShared::new(volume, false));
         let epoch = 1u64;
         shared.current_epoch.store(epoch, Ordering::Release);
         shared.ready_epoch.store(epoch, Ordering::Release);
         shared.output_enabled.store(1, Ordering::Release);
-        pending_tx.try_send((epoch, ring.consumer)).unwrap();
-        let state = CallbackState::new(pending_rx, retired_tx, volume);
+        assert!(pending_prod.try_push((epoch, ring.consumer)).is_ok());
+        let state = CallbackState::new(pending_cons, retired_prod, volume);
         let mut probe = Self {
             shared,
             state,
             producer: ring.producer,
-            pending_tx,
-            retired_rx,
+            pending_prod,
+            retired_cons,
             sample_rate,
             channels,
         };
@@ -64,7 +70,9 @@ impl CallbackProbe {
         written / 2
     }
 
-    /// Publish a fresh R1 ring for `epoch` and make it ready.
+    /// Publish a fresh R1 ring for `epoch` and make it ready. Returns `false`
+    /// when the pending ring is full (the ring/consumer is then released on
+    /// the caller's thread, never in the callback).
     pub fn replace_ring_for_epoch(
         &mut self,
         epoch: u64,
@@ -81,7 +89,7 @@ impl CallbackProbe {
         ring.producer.push_slice(&data);
         self.shared.current_epoch.store(epoch, Ordering::Release);
         self.shared.ready_epoch.store(epoch, Ordering::Release);
-        if self.pending_tx.try_send((epoch, ring.consumer)).is_err() {
+        if self.pending_prod.try_push((epoch, ring.consumer)).is_err() {
             return false;
         }
         self.producer = ring.producer;
@@ -122,8 +130,50 @@ impl CallbackProbe {
         self.shared.clock.latency_us()
     }
 
-    pub fn retired_count(&self) -> usize {
-        self.retired_rx.try_iter().count()
+    pub fn adopted_epoch(&self) -> u64 {
+        self.shared.adopted_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn consumer_epoch(&self) -> u64 {
+        self.shared.consumer_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn pending_capacity(&self) -> usize {
+        PENDING_CONSUMER_CAPACITY
+    }
+
+    pub fn retired_capacity(&self) -> usize {
+        RETIRED_CONSUMER_CAPACITY
+    }
+
+    pub fn overflow_capacity(&self) -> usize {
+        RETIRED_OVERFLOW_CAPACITY
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending_prod.occupied_len()
+    }
+
+    pub fn retired_len(&self) -> usize {
+        self.retired_cons.occupied_len()
+    }
+
+    /// Drain retired consumers on the caller's thread (non-real-time control
+    /// path). Dropping them here releases their ring buffers outside the
+    /// callback.
+    pub fn drain_retired_into(&mut self, out: &mut Vec<RingConsumer>) {
+        while let Some(consumer) = self.retired_cons.try_pop() {
+            out.push(consumer);
+        }
+    }
+
+    /// Drain and count retired consumers (dropping them on the caller thread).
+    pub fn retired_count(&mut self) -> usize {
+        let mut count = 0usize;
+        while self.retired_cons.try_pop().is_some() {
+            count += 1;
+        }
+        count
     }
 
     /// Invoke the production callback body on a preallocated output buffer.

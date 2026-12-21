@@ -10,8 +10,8 @@
 ## 1. 摘要与结论
 
 - 在 `crates/lyrion-audio` 实现了 M2-B 要求的 `AudioEngine` 骨架，模块清晰分离：`error`、`ring`、`pcm`、`resampler`、`clock`、`decoder`、`stream`、`engine`、`testing` 与验证 CLI `m2b-engine`。
-- **R1 双 ring** 已实现并经单元/引擎集成/真实设备测试：每 epoch 独立 `HeapRb`，旧 consumer 经有界通道退回控制线程 drop，旧 epoch PCM 物理上无法进入新 ring；R2 评估后不采用（`ringbuf 0.6` 无安全跨端 reset API）。
-- `MAX_CALLBACK_FRAMES` 已重新定义为回调内分块策略 `CALLBACK_CHUNK_FRAMES = 1024`（不是设备上限）；任意回调长度循环处理，真实设备 44.1 kHz/48 kHz 最大回调 970/1056 帧；计数全局分配器证明真实回调路径（含 epoch 切换与音量变化）**0 堆分配**。
+- **R1 双 ring** 已实现并经单元/引擎集成/真实设备测试：每 epoch 独立 `HeapRb`，旧 consumer 经预分配 SPSC ring（`retired_prod`）或固定 overflow 区退回控制线程 drop；回调路径不分配、不释放、不阻塞、不丢弃 Consumer（M2-B.1 修订，详见 `M2B1_CALLBACK_SAFETY_REPORT.md`）；旧 epoch PCM 物理上无法进入新 ring；R2 评估后不采用（`ringbuf 0.6` 无安全跨端 reset API）。
+- `MAX_CALLBACK_FRAMES` 已重新定义为回调内分块策略 `CALLBACK_CHUNK_FRAMES = 1024`（不是设备上限）；任意回调长度循环处理，真实设备 44.1 kHz/48 kHz 最大回调 970/1056 帧；线程局部计数全局分配器（分别统计 `alloc`/`alloc_zeroed`/`realloc`/`dealloc`）证明回调线程内真实回调路径（含 epoch 切换、retired 满/overflow 满、音量变化）**0 堆分配、0 堆释放**（M2-B.1 修订；测试范围与局限见 `M2B1_CALLBACK_SAFETY_REPORT.md`）。
 - 解码仅本地文件 + Symphonia 0.6.1（MP3/FLAC/WAV-PCM/AAC-LC/ALAC/Ogg Vorbis）；**未加入 `symphonia-opus`，O-31 仍 BLOCK-M2**；HTTP Range 流未实现。
 - 真实设备（Windows 11，3 个 WASAPI shared 端点）18 项脚本化用例全部通过：3 端点播放、自然结束、暂停/恢复冻结、Seek、25 次快速连续 Seek、Realtek→NVIDIA/默认/EDIFIER（48→44.1 目标切换）设备切换、无效设备回退默认、6ch 5.1 WAV 下混立体声输出、44.1→48 重采样、错误输入结构化报错；最终各用例 `underrun_frames=0`、`stream_errors=0`，`latency_ms≈31.9 ms`。
 - 修复一次真实设备（NVIDIA H24F8）曲末 1 个回调（480 帧）的伪 underrun：引入 `eof_epoch`，曲末排空静音不计入 `underrun_frames`。
@@ -81,7 +81,7 @@
 | `crates/lyrion-audio/src/test_support.rs` | 测试 WAV 夹具生成（`cfg(test)`） | §13 |
 | `crates/lyrion-audio/src/lib.rs` | 模块与公共 API 导出；保留 M2-A `output` | — |
 | `crates/lyrion-audio/src/engine_tests.rs` | 无硬件引擎集成测试（Fake 后端 + 真实解码线程） | §13、`TAURI_API_CONTRACT.md` 无 UI 集成要求 |
-| `crates/lyrion-audio/tests/engine_callback_alloc.rs` | 计数分配器真实回调零分配测试 | §13.8 |
+| `crates/lyrion-audio/tests/engine_callback_alloc.rs` | 线程局部计数全局分配器真实回调零分配/零释放测试（alloc/alloc_zeroed/realloc/dealloc 分项） | §13.8 |
 | `crates/lyrion-audio/src/bin/m2b-engine.rs` | 真实设备验证 CLI（含 WAV 生成） | §13、`M2A_POC_REPORT.md` §12 |
 | `M2B_REPORT.md` | 本报告 | — |
 | 架构文档 `M2B_CHANGELOG.md` / `OPEN_DECISIONS.md` / `AUDIO_ENGINE_DESIGN.md` §16 / `DEPENDENCY_LICENSE_AUDIT.md` §2.3/§2.7 / `REVISION_CHANGELOG.md` §8 | 变更记录、实现记录、OPEN 状态、许可证审计、修订日志 | 全部 |
@@ -97,7 +97,7 @@ Host/AudioEngineHandle ──bounded(64) EngineMessage(reply)──▶ 控制线
                                                                │    →R1 ring Producer (仅解码线程持有)
                                                                │    →预缓冲 200ms→ready_epoch→Prepared/Eof/Failed
                                                                └─ 持有 CPAL Stream (WASAPI shared)
-CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + StreamShared 原子量
+CPAL 回调线程: 仅回调状态 (pending_cons/consumer/held_new/retired_prod/overflow/scratch) + StreamShared 原子量
   - 观察 current_epoch → 采纳 pending consumer → 退回旧 consumer
   - 分块 1024 帧 pop_slice → volume ramp → 样本转换 → 写出
   - frames_rendered 仅实际 PCM；underrun 填 0 且 EOF 排空不计
@@ -105,7 +105,7 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 
 - 控制线程负责所有阻塞/设备操作：打开设备、加入/分离解码线程、`preflight_seek`、设备切换、错误恢复退避；`AudioEngine::start` **不打开设备流**，首次 Load 才懒加载。
 - 回调线程与 Host/控制线程不共享锁；快照与诊断通过 `RwLock`/原子量在非实时路径读取。
-- R1 ring consumer 通过每流有界通道（cap 16）发布，旧 consumer 通过有界通道（cap 64）+ 4 槽溢出数组退回，由控制线程 drop；回调不执行堆释放（正常路径）。
+- R1 ring consumer 通过每流预分配 SPSC ring（pending，cap 32）发布；旧 consumer 通过预分配 SPSC ring（retired，cap 128）+ 固定 overflow 区（34 槽）+ `held_new` 退回，由控制线程 drop；回调路径不 drop Consumer、不分配/释放内存、不阻塞（M2-B.1 修订）。
 
 ### 4.3 关键实现决定
 
@@ -147,7 +147,7 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 - `decoder`：WAV 44.1→48（Prepared/EOF/duration/帧数/峰值）、mono 复制、Seek 相位与 preroll、缺失/随机文本/截断 WAV、取消及时退出（<400 ms）、预检（WAV 通过/垃圾/缺失）、PCM16→f32 精确转换。
 - `stream`：未启用/未 ready 写静音不推进时钟；实际 PCM 推进/underrun 填 0；1/2/6 声道任意长度与尾部清零、0 声道安全；10 ms 音量 ramp/静音/取消静音；R1 epoch 切换采纳新 consumer、旧 PCM 不混入、旧 consumer 退回；CPAL 时间戳 latency EMA；EOF 排空不计 underrun；错误码映射与首码保留。
 - `engine`（Fake 后端驱动真实回调体 + 真实解码线程/临时 WAV）：完整生命周期（Load/Play/Pause/Resume/Volume/Mute/Stop/重载 Ready→Play）；Seek/快速连续 Seek/越界 clamp/不允许状态拒绝；自然结束 TrackEnded/Ended/帧数精确；44.1→48 全链路 24000 帧；坏文件/缺失文件/设备打开失败；underrun 恢复与 >1 s buffering 转换；stream error 单次恢复并保持位置；恢复失败最终 Error 无重试循环；设备切换（48k 新流重启）、无效设备回退默认、双失败 Error；shutdown 有界并关闭后端；单声道输出设备。
-- `tests/engine_callback_alloc.rs`：计数全局分配器；1/2/6 声道 × 0/1/7/1024/2185/10000 帧 × f32+i16 × 运行中 epoch 切换/音量/静音 → **0 堆分配**。
+- `tests/engine_callback_alloc.rs`：线程局部计数全局分配器（alloc/alloc_zeroed/realloc/dealloc 分项）；1/2/6 声道 × 0/1/7/1024/2185/10000 帧 × f32+i16 × 运行中 epoch 切换/音量/静音 + retired 满/overflow 满路径 → **0 堆分配、0 堆释放**（仅统计执行回调的线程；其他线程/测试框架分配不计入）。
 
 ### 5.2 真实设备测试（Release `m2b-engine.exe`，本机 Windows 11）
 
@@ -252,7 +252,7 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 | 200 ms 预缓冲 | 完成/VERIFIED（POC） | decoder Prepared 阈值/短文件 EOF；真实 Loading→Playing 约 22–55 ms（含 probe/预缓冲） |
 | underrun 只填静音不改 `frames_rendered` | 完成/VERIFIED（POC） | stream 单测（actual 100/200、underrun 100、clock=100）；引擎 underrun 测试与 >1 s buffering 测试；真实矩阵 underrun=0 |
 | 默认配置优先、打开失败回退、避免 f64/i64 | 完成/VERIFIED（POC） | `stream.rs choose_config`（优先默认，exotic 默认改选同采样率常用格式，不支持 f64/i64）；真实 3 端点 f32 打开成功；Fake 打开失败测试 |
-| 重定义 `MAX_CALLBACK_FRAMES` 为分块策略（真实 970–4490 帧输入） | 完成/VERIFIED（POC） | `CALLBACK_CHUNK_FRAMES=1024` 循环；真实 max 970@44.1k、1056@48k；测试 0/1/7/1024/2185/10000 帧；零分配 |
+| 重定义 `MAX_CALLBACK_FRAMES` 为分块策略（真实 970–4490 帧输入） | 完成/VERIFIED（POC） | `CALLBACK_CHUNK_FRAMES=1024` 循环；真实 max 970@44.1k、1056@48k；测试 0/1/7/1024/2185/10000 帧；零分配、零释放（M2-B.1 修订） |
 | 真实设备：3 端点、暂停/恢复、Seek、快速 Seek、设备切换、默认/无效回退、44.1↔48、6ch 下混、错误文件 | 完成/VERIFIED（POC） | 真实矩阵 t01–t18（§5.2）；各用例 underrun=0、stream_errors=0 |
 | 真实设备：拔插/禁用/服务重启/蓝牙断连/真实 `err_fn` 恢复 | **NOT VERIFIED** | 无法在本机安全注入；恢复逻辑由 Fake 后端注入 stream error 成功/失败两路径测试覆盖（`engine_tests.rs`） |
 | 10 分钟时钟漂移 | 完成/VERIFIED（POC；V0.1 正式口径仍 TARGET） | §5.3：600 s、28,800,000 帧精确、pos=600000、underrun=0、stream_errors=0、逻辑漂移 0 ms（墙钟含加载 600.106 s） |
@@ -274,3 +274,17 @@ CPAL 回调线程: 仅回调状态 (pending_rx/consumer/retired_tx/scratch) + St
 4. **真实硬件/长稳验证**：在可控环境补充物理拔插/禁用设备、音频服务重启、蓝牙断连测试，以及 1 小时长播、真实多声道端点、回环/THD 测量；按 `PERFORMANCE_TARGETS.md` 的 Release 打包协议测量整进程树 PWS/延迟/漂移。
 5. **可选优化（不改变架构边界）**：缓存本地文件 seekability 以避免每次 Seek 重新 probe；按 §7 公式调优暂停恢复瞬态；评估跨平台（当前重点 Windows 11；`OutputBackend` trait 已隔离 CPAL）。
 6. 在获得负责人对下一阶段范围（M2-C/M3/Opus POC）批准前，不自动开始后续阶段。
+
+---
+
+## 10. M2-B.1 回调实时安全审查与修复（2026-12-21）
+
+> 专项报告：`M2B1_CALLBACK_SAFETY_REPORT.md`；变更记录：`M2B_CHANGELOG.md` §6。
+
+- **原始问题**：M2-B 的 `CallbackState` 使用 `crossbeam_channel` 的 retired 通道 + 4 槽 overflow；当两者都满或通道断开时，`retire_consumer`/`drain_overflow` 会在 CPAL 回调线程执行 `drop(old)`；`engine_callback_alloc.rs` 只统计 allocation、不统计 deallocation，因此“零分配”结论并未覆盖堆释放。
+- **修复**：pending/retired 改为预分配的 `ringbuf` SPSC ring（pending cap 32、retired cap 128）+ 固定 overflow 区（34 槽）+ `held_new` 单槽。回调路径不再有任何 `drop(Consumer)`：旧 consumer 只能移入 retired ring 或 overflow；两者都满时保留旧 consumer、把新 consumer 留在 `held_new`/pending 中，输出静音（旧 PCM 不会混入新 epoch），控制线程排空 retired 后自动恢复采纳。`CallbackState::drop`（仅在显式流 teardown 时由 CPAL 工作线程在回调循环结束后或测试线程执行）把剩余 consumer 交给 retired ring，由控制线程释放；`RealBackend::drop` 在停止流前先在控制线程排空 retired。
+- **分配器测试**：`tests/engine_callback_alloc.rs` 重写为线程局部计数，分别统计 `alloc`/`alloc_zeroed`/`realloc`/`dealloc`；仅在执行 `CallbackState::callback` 的线程与区间内计数，预热/准备/断言/其他线程分配均不计入；新增 instrumentation 自检与跨线程隔离测试，以及 retired 满/overflow 满路径的零分配零释放验证。结果：所有被测回调路径 **alloc=0、alloc_zeroed=0、realloc=0、dealloc=0**。
+- **压力测试**：新增 `tests/engine_callback_stress.rs`（3 个测试：控制侧延迟排空 + retired/overflow/pending 全满 + epoch 隔离；pending 积压恢复；120 步混合 epoch/输出开关/音量/静音/部分排空）与 2 个引擎级测试（80 次快速连续 Seek + 并发泵送；6 轮 Load/Seek/Pause/Stop 混合）。所有消费者均有账可查（`created = retired_drained + retired_len + pending_len + 1 active + parked ≤ overflow_cap`），最终 `retired_drained == created - 1`，无丢失、无泄漏、无死锁。
+- **回归**：`cargo test --workspace` **117 passed**（audio lib 64 + callback_realtime 1 + engine_callback_alloc 4 + engine_callback_stress 3 + core 12 + db 17 + providers 13 + src-tauri 3）；fmt/clippy/license/deny/audit/前端检查均通过（详见 `M2B1_CALLBACK_SAFETY_REPORT.md`）。
+- **真实设备回归**：重新构建 Release `m2b-engine.exe` 并执行 18 项矩阵；本次运行期间本机仅枚举到 `扬声器 (Realtek(R) Audio)` 1 个端点（EDIFIER 蓝牙与 NVIDIA HDMI 端点当时不在枚举中），因此仅 Realtek 实际播放、暂停/恢复、Seek、25 次快速 Seek、6ch 下混、44.1→48 重采样、无效文件/设备回退与 10 分钟漂移可重新验证（结果正常，0 underrun/0 stream error）；真实跨端点切换（NVIDIA/EDIFIER）本次未能复测（NOT VERIFIED for this run；M2-B 先前运行曾通过）。
+- **CI**：见 `M2B1_CALLBACK_SAFETY_REPORT.md` §7。

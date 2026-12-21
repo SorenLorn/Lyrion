@@ -612,7 +612,7 @@ impl ControlState {
     }
 
     fn retire_consumers(&mut self) {
-        if let Some(backend) = self.backend.as_ref() {
+        if let Some(backend) = self.backend.as_mut() {
             let mut retired: Vec<RingConsumer> = Vec::new();
             backend.drain_retired(&mut retired);
             drop(retired);
@@ -621,7 +621,7 @@ impl ControlState {
 
     fn close_backend(&mut self) {
         self.shared.output_enabled.store(0, Ordering::Release);
-        if let Some(backend) = self.backend.take() {
+        if let Some(mut backend) = self.backend.take() {
             let mut retired: Vec<RingConsumer> = Vec::new();
             backend.drain_retired(&mut retired);
             backend.close();
@@ -701,7 +701,7 @@ impl ControlState {
         let deadline = Instant::now() + Duration::from_millis(50);
         let mut consumer = consumer;
         loop {
-            let result = match self.backend.as_ref() {
+            let result = match self.backend.as_mut() {
                 Some(backend) => backend.publish_consumer(epoch, consumer),
                 None => return Err(AudioError::internal("no output backend for ring consumer")),
             };

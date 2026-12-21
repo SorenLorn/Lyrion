@@ -2,7 +2,8 @@
 //!
 //! The queue is authoritative in memory only (M2-C scope). `order` is the
 //! fixed playback order (a permutation of item indices); `current_index` is
-//! the currently playing item index within `items`.
+//! always the currently playing item index within `items` (never a position
+//! inside the shuffled order).
 
 use lyrion_core::{QueueContext, QueueSnapshot, RepeatMode, TrackSummary};
 use std::hash::BuildHasher;
@@ -12,6 +13,7 @@ use std::hash::Hasher;
 #[derive(Debug, Clone)]
 pub(crate) struct QueueModel {
     pub(crate) items: Vec<TrackSummary>,
+    /// Item index in `items` of the currently playing track.
     current_index: Option<u32>,
     pub(crate) repeat: RepeatMode,
     shuffle: bool,
@@ -37,7 +39,6 @@ impl QueueModel {
 
     /// Replace the queue contents and (optionally) its context. The current
     /// index is cleared; playback starts from the first item on next/load.
-    #[allow(dead_code)] // M2-C queue-loading command lands in a later phase
     pub fn set_items(&mut self, items: Vec<TrackSummary>, context: Option<QueueContext>) {
         self.items = items;
         self.context = context;
@@ -51,26 +52,20 @@ impl QueueModel {
         self.bump_revision();
     }
 
-    /// Toggle shuffle. When enabling, regenerate the fixed order while keeping
-    /// the current track as the current item.
+    /// Toggle shuffle. When enabling or disabling, regenerate the fixed order
+    /// while keeping `current_index` (an item index) unchanged so the current
+    /// track identity is preserved.
     pub fn set_shuffle(&mut self, shuffle: bool) {
         if self.shuffle == shuffle {
             return;
         }
         self.shuffle = shuffle;
-        let current = self.current_index;
         self.order = self.build_order();
-        if let Some(cur) = current {
-            if let Some(pos) = self.order.iter().position(|&i| i == cur) {
-                self.current_index = Some(pos as u32);
-            }
-        }
         self.bump_revision();
     }
 
     pub fn current_track(&self) -> Option<&TrackSummary> {
-        self.current_index
-            .and_then(|i| self.items.get(i as usize))
+        self.current_index.and_then(|i| self.items.get(i as usize))
     }
 
     pub fn current_track_id(&self) -> Option<String> {
@@ -159,9 +154,9 @@ impl QueueModel {
         let mut order: Vec<u32> = (0..self.items.len() as u32).collect();
         if self.shuffle && order.len() > 1 {
             // Fisher-Yates with RandomState-derived values (std only, no new
-            // dependency). Deterministic enough for a fixed shuffle sequence.
+            // dependency).
             let state = std::collections::hash_map::RandomState::new();
-            for i in (1..order.len() as usize).rev() {
+            for i in (1..order.len()).rev() {
                 let hash = state.build_hasher().finish();
                 let j = (hash % (i as u64 + 1)) as usize;
                 order.swap(i, j);
@@ -243,20 +238,70 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_keeps_current_and_is_a_permutation() {
+    fn shuffle_keeps_current_track_identity_and_navigates_in_shuffled_order() {
         let mut q = QueueModel::empty();
-        q.set_items(vec![track("a"), track("b"), track("c")], None);
-        q.set_current(1);
+        q.set_items(vec![track("a"), track("b"), track("c"), track("d")], None);
+        q.set_current(1); // current track is "b" (item index 1)
         q.set_shuffle(true);
-        // current stays b (index 1)
+
+        // Regression: current_index must remain the item index, never a
+        // position inside the shuffled order, so the current track identity
+        // ("b") is preserved.
+        assert_eq!(q.current_track_id().as_deref(), Some("b"));
         assert_eq!(q.current_index(), Some(1));
-        // order is a permutation of 0..3
+
+        // order is a permutation of 0..4
         let mut sorted = q.order.clone();
         sorted.sort_unstable();
-        assert_eq!(sorted, vec![0, 1, 2]);
-        // next/previous still resolve within the permutation
-        assert!(q.next_index().is_some());
-        assert!(q.previous_index().is_some());
+        assert_eq!(sorted, vec![0, 1, 2, 3]);
+
+        // Next/Previous navigate according to the shuffled order around the
+        // current item's position. Use Repeat::All so wrap-around is exercised
+        // regardless of where the current item lands in the permutation.
+        q.set_repeat(RepeatMode::All);
+        let len = q.order.len();
+        let pos = q.order.iter().position(|&i| i == 1).unwrap();
+        let next_item = q.order[(pos + 1) % len];
+        let prev_item = q.order[(pos + len - 1) % len];
+        assert_eq!(q.next_index(), Some(next_item));
+        assert_eq!(q.previous_index(), Some(prev_item));
+        assert_eq!(
+            q.items[next_item as usize].id,
+            q.items[q.next_index().unwrap() as usize].id
+        );
+
+        // Switching the current track while shuffled keeps the new identity.
+        q.set_current(3); // "d"
+        assert_eq!(q.current_track_id().as_deref(), Some("d"));
+        assert_eq!(q.current_index(), Some(3));
+
+        // Disabling shuffle restores the original item order and keeps the
+        // current track identity.
+        q.set_repeat(RepeatMode::Off);
+        q.set_shuffle(false);
+        assert_eq!(q.current_track_id().as_deref(), Some("d"));
+        assert_eq!(q.current_index(), Some(3));
+        assert_eq!(q.order, vec![0, 1, 2, 3]);
+        // "d" is last in original order; repeat off stops at boundary.
+        assert_eq!(q.next_index(), None);
+        assert_eq!(q.previous_index(), Some(2));
+
+        q.set_current(1); // "b"
+        assert_eq!(q.next_index(), Some(2));
+        assert_eq!(q.previous_index(), Some(0));
+    }
+
+    #[test]
+    fn shuffle_off_is_identity_order_and_preserves_track() {
+        let mut q = QueueModel::empty();
+        q.set_items(vec![track("a"), track("b"), track("c")], None);
+        q.set_shuffle(true);
+        q.set_current(2); // "c"
+        let current_id = q.current_track_id();
+        q.set_shuffle(false);
+        assert_eq!(q.current_track_id(), current_id);
+        assert_eq!(q.current_index(), Some(2));
+        assert_eq!(q.order, vec![0, 1, 2]);
     }
 
     #[test]

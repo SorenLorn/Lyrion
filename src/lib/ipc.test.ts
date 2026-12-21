@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { ipc, normalizeApiError, resetIpcBridge, setIpcBridge } from "./ipc";
-import { makeMockIpc } from "../test/mockIpc";
+import { isStalePlaybackEvent, ipc, normalizeApiError, resetIpcBridge, setIpcBridge } from "./ipc";
+import { makeBootstrapData, makeMockIpc } from "../test/mockIpc";
 
 afterEach(() => {
   resetIpcBridge();
@@ -40,5 +40,91 @@ describe("ipc boundary", () => {
       message: "Unexpected error",
       retryable: false,
     });
+  });
+
+  it("routes player_set_queue through the bridge", async () => {
+    const mock = makeMockIpc();
+    setIpcBridge(mock);
+    const view = await ipc.playerSetQueue(["a", "b"], { type: "album", id: "alb" }, 1, true);
+    expect(view.playback.status).toBe("idle");
+    expect(mock.calls).toContain("player_set_queue");
+  });
+
+  it("subscribes and unsubscribes all six player events through one entry", async () => {
+    const mock = makeMockIpc();
+    setIpcBridge(mock);
+    const seen: Array<[string, unknown]> = [];
+    const unsubscribe = await ipc.subscribePlayerEvents({
+      state: (payload) => seen.push(["state", payload]),
+      progress: (payload) => seen.push(["progress", payload]),
+      trackEnded: (payload) => seen.push(["trackEnded", payload]),
+      error: (payload) => seen.push(["error", payload]),
+      device: (payload) => seen.push(["device", payload]),
+      underrun: (payload) => seen.push(["underrun", payload]),
+    });
+
+    const statePayload = makeBootstrapData().player;
+    mock.emitPlayerEvent("state", statePayload);
+    mock.emitPlayerEvent("progress", {
+      trackId: "t1",
+      positionMs: 100,
+      durationMs: 1000,
+      atUnixMs: 1,
+      epoch: 1,
+      requestId: 1,
+    });
+    mock.emitPlayerEvent("trackEnded", {
+      trackId: "t1",
+      epoch: 1,
+      requestId: 1,
+      atUnixMs: 2,
+    });
+    mock.emitPlayerEvent("error", {
+      code: "AUDIO_DECODE_FAILED",
+      message: "bad",
+      retryable: false,
+      details: null,
+      trackId: "t1",
+      epoch: 1,
+      requestId: 1,
+      atUnixMs: 3,
+    });
+    mock.emitPlayerEvent("device", {
+      deviceId: null,
+      name: "Speakers",
+      epoch: 1,
+      requestId: 1,
+      atUnixMs: 4,
+    });
+    mock.emitPlayerEvent("underrun", {
+      countDelta: 2,
+      epoch: 1,
+      requestId: 1,
+      atUnixMs: 5,
+    });
+
+    expect(seen.map(([name]) => name)).toEqual([
+      "state",
+      "progress",
+      "trackEnded",
+      "error",
+      "device",
+      "underrun",
+    ]);
+    expect(seen[1]?.[1]).toMatchObject({ trackId: "t1", positionMs: 100, requestId: 1 });
+
+    unsubscribe();
+    mock.emitPlayerEvent("state", statePayload);
+    expect(seen).toHaveLength(6);
+  });
+
+  it("discards events from an older epoch or revision", () => {
+    expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 1, revision: 99 })).toBe(true);
+    expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 2, revision: 9 })).toBe(true);
+    expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 2, revision: 11 })).toBe(false);
+    expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 3, revision: 1 })).toBe(false);
+    // Progress payloads have no revision: epoch alone decides.
+    expect(isStalePlaybackEvent({ epoch: 2 }, { epoch: 1 })).toBe(true);
+    expect(isStalePlaybackEvent({ epoch: 2 }, { epoch: 2 })).toBe(false);
   });
 });

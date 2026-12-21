@@ -3,24 +3,52 @@
  *
  * Components and stores must call these functions rather than importing Tauri
  * APIs directly. Tests inject an in-memory bridge with `setIpcBridge`; the real
- * bridge wraps Tauri `invoke`. The frontend never accesses the file system,
- * SQLite, the network or credentials directly.
+ * bridge wraps Tauri `invoke` and `listen`. The frontend never accesses the
+ * file system, SQLite, the network or credentials directly.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ApiError,
   BootstrapData,
   DiagnosticsData,
   LibraryRoot,
   PlaybackStateSnapshot,
+  PlayerDeviceEvent,
+  PlayerErrorEvent,
+  PlayerProgress,
   PlayerStateView,
+  PlayerTrackEnded,
+  PlayerUnderrunEvent,
   ProviderInfo,
+  QueueContext,
   QueueSnapshot,
   RepeatMode,
   SettingValues,
 } from "./types";
 
 export const IPC_CONTRACT_VERSION = 1;
+
+/** Canonical Tauri event names emitted by PlayerService. */
+export const PLAYER_EVENT_NAMES = {
+  state: "player:state",
+  progress: "player:progress",
+  trackEnded: "player:track-ended",
+  error: "player:error",
+  device: "player:device",
+  underrun: "player:underrun",
+} as const;
+
+export interface PlayerEventHandlers {
+  state?: (payload: PlaybackStateSnapshot) => void;
+  progress?: (payload: PlayerProgress) => void;
+  trackEnded?: (payload: PlayerTrackEnded) => void;
+  error?: (payload: PlayerErrorEvent) => void;
+  device?: (payload: PlayerDeviceEvent) => void;
+  underrun?: (payload: PlayerUnderrunEvent) => void;
+}
+
+export type PlayerUnsubscribe = () => void;
 
 export interface IpcBridge {
   appBootstrap(): Promise<BootstrapData>;
@@ -46,7 +74,18 @@ export interface IpcBridge {
   playerPrevious(): Promise<PlayerStateView>;
   playerSetRepeat(mode: RepeatMode): Promise<QueueSnapshot>;
   playerSetShuffle(shuffle: boolean): Promise<QueueSnapshot>;
+  playerSetQueue(
+    trackIds: string[],
+    context?: QueueContext | null,
+    startIndex?: number,
+    autoplay?: boolean,
+  ): Promise<PlayerStateView>;
   playerListOutputDevices(): Promise<Array<{ id: string | null; name: string }>>;
+  /**
+   * Unified subscription entry for all `player:*` events. Returns one
+   * unsubscribe function that detaches every registered listener.
+   */
+  subscribePlayerEvents(handlers: PlayerEventHandlers): Promise<PlayerUnsubscribe>;
 }
 
 function realBridge(): IpcBridge {
@@ -81,8 +120,49 @@ function realBridge(): IpcBridge {
       invoke<QueueSnapshot>("player_set_repeat", { mode }),
     playerSetShuffle: (shuffle) =>
       invoke<QueueSnapshot>("player_set_shuffle", { shuffle }),
+    playerSetQueue: (trackIds, context, startIndex, autoplay) =>
+      invoke<PlayerStateView>("player_set_queue", {
+        trackIds,
+        context: context ?? null,
+        startIndex: startIndex ?? 0,
+        autoplay: autoplay ?? true,
+      }),
     playerListOutputDevices: () =>
       invoke<Array<{ id: string | null; name: string }>>("player_list_output_devices"),
+    subscribePlayerEvents: async (handlers) => {
+      const entries: Array<[string, (payload: unknown) => void]> = [];
+      const add = <K extends keyof PlayerEventHandlers>(key: K, name: string) => {
+        const handler = handlers[key];
+        if (!handler) return;
+        entries.push([name, (payload) => (handler as (value: unknown) => void)(payload)]);
+      };
+      add("state", PLAYER_EVENT_NAMES.state);
+      add("progress", PLAYER_EVENT_NAMES.progress);
+      add("trackEnded", PLAYER_EVENT_NAMES.trackEnded);
+      add("error", PLAYER_EVENT_NAMES.error);
+      add("device", PLAYER_EVENT_NAMES.device);
+      add("underrun", PLAYER_EVENT_NAMES.underrun);
+
+      let cancelled = false;
+      const unlistens: UnlistenFn[] = [];
+      await Promise.all(
+        entries.map(async ([name, handler]) => {
+          const unlisten = await listen<unknown>(name, (event) => handler(event.payload));
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistens.push(unlisten);
+          }
+        }),
+      );
+      return () => {
+        if (cancelled) return;
+        cancelled = true;
+        for (const unlisten of unlistens.splice(0)) {
+          unlisten();
+        }
+      };
+    },
   };
 }
 
@@ -123,8 +203,32 @@ export const ipc: IpcBridge = {
   playerPrevious: () => currentBridge().playerPrevious(),
   playerSetRepeat: (mode) => currentBridge().playerSetRepeat(mode),
   playerSetShuffle: (shuffle) => currentBridge().playerSetShuffle(shuffle),
+  playerSetQueue: (trackIds, context, startIndex, autoplay) =>
+    currentBridge().playerSetQueue(trackIds, context, startIndex, autoplay),
   playerListOutputDevices: () => currentBridge().playerListOutputDevices(),
+  subscribePlayerEvents: (handlers) => currentBridge().subscribePlayerEvents(handlers),
 };
+
+/**
+ * Freshness helper for `player:state` / `player:progress` payloads: an event
+ * from an older epoch, or the same epoch with a smaller revision, must be
+ * discarded by the UI state layer.
+ */
+export function isStalePlaybackEvent(
+  known: { epoch: number; revision?: number },
+  incoming: { epoch: number; revision?: number },
+): boolean {
+  if (incoming.epoch < known.epoch) return true;
+  if (
+    incoming.epoch === known.epoch &&
+    known.revision !== undefined &&
+    incoming.revision !== undefined &&
+    incoming.revision < known.revision
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** Normalize unknown rejected values into the contract `ApiError` shape. */
 export function normalizeApiError(error: unknown): ApiError {

@@ -283,6 +283,48 @@ export interface PlayerStateView {
   queue: QueueSnapshot;
 }
 
+export interface PlayerProgress {
+  trackId: Id | null;
+  positionMs: number;
+  durationMs: number | null;
+  atUnixMs: number;
+  epoch: number;
+  requestId: number;
+}
+
+export interface PlayerTrackEnded {
+  trackId: Id | null;
+  epoch: number;
+  requestId: number;
+  atUnixMs: number;
+}
+
+export interface PlayerErrorEvent {
+  code: ApiErrorCode;
+  message: string;
+  retryable: boolean;
+  details: Record<string, unknown> | null;
+  trackId: Id | null;
+  epoch: number;
+  requestId: number;
+  atUnixMs: number;
+}
+
+export interface PlayerDeviceEvent {
+  deviceId: string | null;
+  name: string;
+  epoch: number;
+  requestId: number;
+  atUnixMs: number;
+}
+
+export interface PlayerUnderrunEvent {
+  countDelta: number;
+  epoch: number;
+  requestId: number;
+  atUnixMs: number;
+}
+
 export interface SettingValues {
   audio: { volume: number; muted: boolean; outputDeviceId: string | null };
   playback: { repeat: RepeatMode; shuffle: boolean; restoreQueueOnStartup: boolean };

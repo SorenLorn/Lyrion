@@ -1,4 +1,4 @@
-import type { IpcBridge } from "../lib/ipc";
+import type { IpcBridge, PlayerEventHandlers } from "../lib/ipc";
 import type {
   BootstrapData,
   DiagnosticsData,
@@ -101,6 +101,7 @@ function makeIdleSnapshot(): PlaybackStateSnapshot {
 
 export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & {
   calls: string[];
+  emitPlayerEvent(event: keyof PlayerEventHandlers, payload: unknown): void;
 } {
   const state: MockIpcState = {
     bootstrap: overrides.bootstrap ?? makeBootstrapData(),
@@ -112,6 +113,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     ...(overrides.queue ? { queue: overrides.queue } : {}),
   };
   const calls: string[] = [];
+  const subscribers = new Set<PlayerEventHandlers>();
   const playerSnapshot = (): PlaybackStateSnapshot =>
     state.player?.playback ?? makeIdleSnapshot();
   const playerView = (): PlayerStateView =>
@@ -235,6 +237,23 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     playerListOutputDevices: () => {
       calls.push("player_list_output_devices");
       return Promise.resolve([]);
+    },
+    playerSetQueue: (trackIds, context, startIndex, autoplay) => {
+      calls.push("player_set_queue");
+      return Promise.resolve(playerView());
+    },
+    subscribePlayerEvents: async (handlers) => {
+      calls.push("player:subscribe");
+      subscribers.add(handlers);
+      return () => {
+        subscribers.delete(handlers);
+      };
+    },
+    emitPlayerEvent: (event, payload) => {
+      for (const subscriber of subscribers) {
+        const handler = subscriber[event] as ((value: unknown) => void) | undefined;
+        handler?.(payload);
+      }
     },
   };
 }

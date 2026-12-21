@@ -10,11 +10,11 @@ use std::sync::Arc;
 
 mod player;
 
-use lyrion_audio::{EngineOptions, list_output_devices as list_audio_output_devices};
+use lyrion_audio::{list_output_devices as list_audio_output_devices, EngineOptions};
 use lyrion_core::{
     ApiError, ApiErrorCode, ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData,
-    DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary,
-    PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueSnapshot, RepeatMode, OutputDevice,
+    DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary, OutputDevice,
+    PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
     ScanInfo, ScanStatus, SettingValues, API_VERSION,
 };
 use lyrion_db::Db;
@@ -312,10 +312,7 @@ fn player_seek(state: State<'_, AppState>, position_ms: i64) -> ApiResult<Playba
 }
 
 #[tauri::command]
-fn player_set_volume(
-    state: State<'_, AppState>,
-    volume: f64,
-) -> ApiResult<PlaybackStateSnapshot> {
+fn player_set_volume(state: State<'_, AppState>, volume: f64) -> ApiResult<PlaybackStateSnapshot> {
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err(ApiError::validation(
             "volume must be a finite number in [0.0, 1.0]",
@@ -355,16 +352,36 @@ fn player_previous(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
 }
 
 #[tauri::command]
-fn player_set_repeat(
-    state: State<'_, AppState>,
-    mode: RepeatMode,
-) -> ApiResult<QueueSnapshot> {
+fn player_set_repeat(state: State<'_, AppState>, mode: RepeatMode) -> ApiResult<QueueSnapshot> {
     player_handle(&state)?.set_repeat(mode)
 }
 
 #[tauri::command]
 fn player_set_shuffle(state: State<'_, AppState>, shuffle: bool) -> ApiResult<QueueSnapshot> {
     player_handle(&state)?.set_shuffle(shuffle)
+}
+
+#[tauri::command]
+fn player_set_queue(
+    state: State<'_, AppState>,
+    track_ids: Vec<String>,
+    context: Option<QueueContext>,
+    start_index: Option<i64>,
+    autoplay: Option<bool>,
+) -> ApiResult<PlayerStateView> {
+    if track_ids.is_empty() {
+        return Err(ApiError::validation("trackIds must not be empty"));
+    }
+    if track_ids.iter().any(|id| id.trim().is_empty()) {
+        return Err(ApiError::validation("trackIds must not contain empty ids"));
+    }
+    let start = start_index.unwrap_or(0);
+    if start < 0 {
+        return Err(ApiError::validation("startIndex must be >= 0"));
+    }
+    let start =
+        u32::try_from(start).map_err(|_| ApiError::validation("startIndex is too large"))?;
+    player_handle(&state)?.set_queue(&track_ids, context, Some(start), autoplay.unwrap_or(true))
 }
 
 #[tauri::command]
@@ -411,6 +428,7 @@ pub fn run() {
             player_previous,
             player_set_repeat,
             player_set_shuffle,
+            player_set_queue,
             player_list_output_devices
         ])
         .run(tauri::generate_context!())

@@ -3,7 +3,11 @@ import type {
   BootstrapData,
   DiagnosticsData,
   LibraryRoot,
+  PlaybackStateSnapshot,
+  PlayerStateView,
   ProviderInfo,
+  QueueSnapshot,
+  RepeatMode,
   SettingValues,
 } from "../lib/types";
 
@@ -73,6 +77,26 @@ export interface MockIpcState {
   roots: LibraryRoot[];
   providers: ProviderInfo[];
   diagnostics?: DiagnosticsData;
+  player?: PlayerStateView;
+  queue?: QueueSnapshot;
+}
+
+function makeIdleSnapshot(): PlaybackStateSnapshot {
+  return {
+    status: "idle",
+    buffering: false,
+    trackId: null,
+    positionMs: 0,
+    atUnixMs: 0,
+    durationMs: null,
+    epoch: 0,
+    requestId: 0,
+    revision: 0,
+    volume: 1,
+    muted: false,
+    outputDevice: null,
+    error: null,
+  };
 }
 
 export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & {
@@ -84,8 +108,24 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     roots: overrides.roots ?? [],
     providers: overrides.providers ?? [],
     ...(overrides.diagnostics ? { diagnostics: overrides.diagnostics } : {}),
+    ...(overrides.player ? { player: overrides.player } : {}),
+    ...(overrides.queue ? { queue: overrides.queue } : {}),
   };
   const calls: string[] = [];
+  const playerSnapshot = (): PlaybackStateSnapshot =>
+    state.player?.playback ?? makeIdleSnapshot();
+  const playerView = (): PlayerStateView =>
+    state.player ?? {
+      playback: makeIdleSnapshot(),
+      queue: state.queue ?? {
+        revision: 0,
+        currentIndex: null,
+        items: [],
+        context: null,
+        repeat: "off",
+        shuffle: false,
+      },
+    };
   return {
     calls,
     appBootstrap: () => {
@@ -108,6 +148,93 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     providersList: () => {
       calls.push("providers_list");
       return Promise.resolve(state.providers);
+    },
+    playerGetState: () => {
+      calls.push("player_get_state");
+      return Promise.resolve(playerView());
+    },
+    playerGetQueue: () => {
+      calls.push("player_get_queue");
+      return Promise.resolve(
+        state.queue ?? {
+          revision: 0,
+          currentIndex: null,
+          items: [],
+          context: null,
+          repeat: "off",
+          shuffle: false,
+        },
+      );
+    },
+    playerLoad: (trackId, startMs, autoplay) => {
+      calls.push("player_load");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerPlay: () => {
+      calls.push("player_play");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerPause: () => {
+      calls.push("player_pause");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerStop: () => {
+      calls.push("player_stop");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerSeek: (positionMs) => {
+      calls.push("player_seek");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerSetVolume: (volume) => {
+      calls.push("player_set_volume");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerSetMuted: (muted) => {
+      calls.push("player_set_muted");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerSetOutputDevice: (deviceId) => {
+      calls.push("player_set_output_device");
+      return Promise.resolve(playerSnapshot());
+    },
+    playerNext: () => {
+      calls.push("player_next");
+      return Promise.resolve(playerView());
+    },
+    playerPrevious: () => {
+      calls.push("player_previous");
+      return Promise.resolve(playerView());
+    },
+    playerSetRepeat: (mode: RepeatMode) => {
+      calls.push("player_set_repeat");
+      return Promise.resolve(
+        state.queue ?? {
+          revision: 0,
+          currentIndex: null,
+          items: [],
+          context: null,
+          repeat: mode,
+          shuffle: false,
+        },
+      );
+    },
+    playerSetShuffle: (shuffle) => {
+      calls.push("player_set_shuffle");
+      return Promise.resolve(
+        state.queue ?? {
+          revision: 0,
+          currentIndex: null,
+          items: [],
+          context: null,
+          repeat: "off",
+          shuffle,
+        },
+      );
+    },
+    playerListOutputDevices: () => {
+      calls.push("player_list_output_devices");
+      return Promise.resolve([]);
     },
   };
 }

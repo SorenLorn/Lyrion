@@ -635,6 +635,15 @@ impl QueueSnapshot {
     }
 }
 
+/// Combined playback + queue view returned by `player_get_state`.
+/// Pure composition DTO: no business logic, fields are existing types.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerStateView {
+    pub playback: PlaybackStateSnapshot,
+    pub queue: QueueSnapshot,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSettings {

@@ -6,23 +6,31 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+mod player;
+
+use lyrion_audio::{EngineOptions, list_output_devices as list_audio_output_devices};
 use lyrion_core::{
-    ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData, DiagnosticsDb,
-    DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary, PlaybackStateSnapshot,
-    ProviderInfo, QueueSnapshot, ScanInfo, ScanStatus, SettingValues, API_VERSION,
+    ApiError, ApiErrorCode, ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData,
+    DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary,
+    PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueSnapshot, RepeatMode, OutputDevice,
+    ScanInfo, ScanStatus, SettingValues, API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
+
+use crate::player::{PlayerService, PlayerServiceHandle};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt;
 use tracing_subscriber::fmt::format::FmtSpan;
 
 pub struct AppState {
-    db: Db,
+    db: Arc<Db>,
     log_dir: PathBuf,
     db_path: PathBuf,
     _log_guard: WorkerGuard,
+    player: Option<PlayerService>,
 }
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -59,14 +67,21 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
     let _guard = init_logging(&log_dir)?;
     let db_path = data_dir.join("lyrion.db");
     let backup_dir = data_dir.join("backups");
-    let db = Db::open_write(&db_path, Some(&backup_dir))?;
-    let _settings = db.load_settings().map_err(|e| e.to_string())?;
+    let db = Arc::new(Db::open_write(&db_path, Some(&backup_dir))?);
+    let settings = db.load_settings().map_err(|e| e.to_string())?;
+    let engine_options = EngineOptions {
+        output_device_id: settings.audio.output_device_id.clone(),
+        volume: settings.audio.volume as f32,
+        muted: settings.audio.muted,
+        ..EngineOptions::default()
+    };
+    let player = PlayerService::start(handle.clone(), Arc::clone(&db), engine_options)?;
 
     tracing::info!(
         data_dir = %data_dir.display(),
         db_path = %db_path.display(),
         schema_version = db.schema_version().unwrap_or(-1),
-        "Lyrion host started (M1 startup path: offline, no audio device opened)"
+        "Lyrion host started (M2-C: audio engine and player service initialized)"
     );
 
     Ok(AppState {
@@ -74,6 +89,7 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         log_dir,
         db_path,
         _log_guard: _guard,
+        player: Some(player),
     })
 }
 
@@ -116,9 +132,24 @@ fn app_bootstrap(app: tauri::AppHandle, state: State<'_, AppState>) -> ApiResult
     let latest_scan = state.db.latest_scan_task()?;
     let active_scan = latest_active_scan(&state, &latest_scan);
 
-    let mut player = PlaybackStateSnapshot::idle(now_ms());
-    player.volume = settings.audio.volume;
-    player.muted = settings.audio.muted;
+    let (player, queue) = match state.player.as_ref() {
+        Some(p) => match p.handle().get_state() {
+            Ok(view) => (view.playback, view.queue),
+            Err(e) => {
+                tracing::warn!("player state unavailable, serving idle: {e}");
+                let mut snap = PlaybackStateSnapshot::idle(now_ms());
+                snap.volume = settings.audio.volume;
+                snap.muted = settings.audio.muted;
+                (snap, QueueSnapshot::empty())
+            }
+        },
+        None => {
+            let mut snap = PlaybackStateSnapshot::idle(now_ms());
+            snap.volume = settings.audio.volume;
+            snap.muted = settings.audio.muted;
+            (snap, QueueSnapshot::empty())
+        }
+    };
 
     tracing::info!(
         track_count,
@@ -142,7 +173,7 @@ fn app_bootstrap(app: tauri::AppHandle, state: State<'_, AppState>) -> ApiResult
             revision: 0,
         },
         player,
-        queue: QueueSnapshot::empty(),
+        queue,
         providers,
         active_scan,
     })
@@ -198,9 +229,20 @@ fn diagnostics_get(
         },
         log_dir: state.log_dir.display().to_string(),
         audio: DiagnosticsAudio {
-            status: "not_initialized".into(),
+            status: match state.player.as_ref() {
+                Some(p) => match p.handle().get_state() {
+                    Ok(_) => "initialized".into(),
+                    Err(_) => "error".into(),
+                },
+                None => "not_initialized".into(),
+            },
             device_id: settings.audio.output_device_id,
-            device_name: None,
+            device_name: state
+                .player
+                .as_ref()
+                .and_then(|p| p.handle().get_state().ok())
+                .and_then(|view| view.playback.output_device)
+                .map(|d| d.name),
             underrun_count: 0,
         },
         scan: DiagnosticsScan {
@@ -209,6 +251,135 @@ fn diagnostics_get(
         },
         providers,
     })
+}
+
+fn player_handle(state: &AppState) -> ApiResult<PlayerServiceHandle> {
+    state
+        .player
+        .as_ref()
+        .map(|p| p.handle())
+        .ok_or_else(|| ApiError::internal("player service is not initialized"))
+}
+
+#[tauri::command]
+fn player_get_state(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    player_handle(&state)?.get_state()
+}
+
+#[tauri::command]
+fn player_get_queue(state: State<'_, AppState>) -> ApiResult<QueueSnapshot> {
+    player_handle(&state)?.get_queue()
+}
+
+#[tauri::command]
+fn player_load(
+    state: State<'_, AppState>,
+    track_id: String,
+    start_ms: Option<i64>,
+    autoplay: Option<bool>,
+) -> ApiResult<PlaybackStateSnapshot> {
+    if track_id.trim().is_empty() {
+        return Err(ApiError::validation("trackId must not be empty"));
+    }
+    let start_ms = start_ms.unwrap_or(0);
+    if start_ms < 0 {
+        return Err(ApiError::validation("startMs must be >= 0"));
+    }
+    player_handle(&state)?.load(&track_id, start_ms as u64, autoplay.unwrap_or(true))
+}
+
+#[tauri::command]
+fn player_play(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    player_handle(&state)?.play()
+}
+
+#[tauri::command]
+fn player_pause(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    player_handle(&state)?.pause()
+}
+
+#[tauri::command]
+fn player_stop(state: State<'_, AppState>) -> ApiResult<PlaybackStateSnapshot> {
+    player_handle(&state)?.stop()
+}
+
+#[tauri::command]
+fn player_seek(state: State<'_, AppState>, position_ms: i64) -> ApiResult<PlaybackStateSnapshot> {
+    if position_ms < 0 {
+        return Err(ApiError::validation("positionMs must be >= 0"));
+    }
+    player_handle(&state)?.seek(position_ms as u64)
+}
+
+#[tauri::command]
+fn player_set_volume(
+    state: State<'_, AppState>,
+    volume: f64,
+) -> ApiResult<PlaybackStateSnapshot> {
+    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        return Err(ApiError::validation(
+            "volume must be a finite number in [0.0, 1.0]",
+        ));
+    }
+    player_handle(&state)?.set_volume(volume as f32)
+}
+
+#[tauri::command]
+fn player_set_muted(state: State<'_, AppState>, muted: bool) -> ApiResult<PlaybackStateSnapshot> {
+    player_handle(&state)?.set_muted(muted)
+}
+
+#[tauri::command]
+fn player_set_output_device(
+    state: State<'_, AppState>,
+    device_id: Option<String>,
+) -> ApiResult<PlaybackStateSnapshot> {
+    if let Some(id) = device_id.as_ref() {
+        if id.trim().is_empty() {
+            return Err(ApiError::validation(
+                "deviceId must not be empty (use null for the system default)",
+            ));
+        }
+    }
+    player_handle(&state)?.set_output_device(device_id)
+}
+
+#[tauri::command]
+fn player_next(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    player_handle(&state)?.next()
+}
+
+#[tauri::command]
+fn player_previous(state: State<'_, AppState>) -> ApiResult<PlayerStateView> {
+    player_handle(&state)?.previous()
+}
+
+#[tauri::command]
+fn player_set_repeat(
+    state: State<'_, AppState>,
+    mode: RepeatMode,
+) -> ApiResult<QueueSnapshot> {
+    player_handle(&state)?.set_repeat(mode)
+}
+
+#[tauri::command]
+fn player_set_shuffle(state: State<'_, AppState>, shuffle: bool) -> ApiResult<QueueSnapshot> {
+    player_handle(&state)?.set_shuffle(shuffle)
+}
+
+#[tauri::command]
+fn player_list_output_devices() -> ApiResult<Vec<OutputDevice>> {
+    list_audio_output_devices()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .map(|d| OutputDevice {
+                    id: Some(d.id),
+                    name: d.name,
+                })
+                .collect()
+        })
+        .map_err(|e| ApiError::new(ApiErrorCode::AudioDeviceUnavailable, format!("{e}")))
 }
 
 pub fn run() {
@@ -225,10 +396,33 @@ pub fn run() {
             settings_get,
             library_list_roots,
             providers_list,
-            diagnostics_get
+            diagnostics_get,
+            player_get_state,
+            player_get_queue,
+            player_load,
+            player_play,
+            player_pause,
+            player_stop,
+            player_seek,
+            player_set_volume,
+            player_set_muted,
+            player_set_output_device,
+            player_next,
+            player_previous,
+            player_set_repeat,
+            player_set_shuffle,
+            player_list_output_devices
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lyrion");
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        if let Some(player) = self.player.take() {
+            player.shutdown();
+        }
+    }
 }
 
 #[cfg(test)]

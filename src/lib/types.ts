@@ -278,6 +278,11 @@ export interface QueueSnapshot {
   shuffle: boolean;
 }
 
+export interface PlayerStateView {
+  playback: PlaybackStateSnapshot;
+  queue: QueueSnapshot;
+}
+
 export interface SettingValues {
   audio: { volume: number; muted: boolean; outputDeviceId: string | null };
   playback: { repeat: RepeatMode; shuffle: boolean; restoreQueueOnStartup: boolean };

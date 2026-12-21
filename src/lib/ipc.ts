@@ -12,7 +12,11 @@ import type {
   BootstrapData,
   DiagnosticsData,
   LibraryRoot,
+  PlaybackStateSnapshot,
+  PlayerStateView,
   ProviderInfo,
+  QueueSnapshot,
+  RepeatMode,
   SettingValues,
 } from "./types";
 
@@ -24,6 +28,25 @@ export interface IpcBridge {
   settingsGet(): Promise<SettingValues>;
   libraryListRoots(): Promise<LibraryRoot[]>;
   providersList(): Promise<ProviderInfo[]>;
+  playerGetState(): Promise<PlayerStateView>;
+  playerGetQueue(): Promise<QueueSnapshot>;
+  playerLoad(
+    trackId: string,
+    startMs?: number,
+    autoplay?: boolean,
+  ): Promise<PlaybackStateSnapshot>;
+  playerPlay(): Promise<PlaybackStateSnapshot>;
+  playerPause(): Promise<PlaybackStateSnapshot>;
+  playerStop(): Promise<PlaybackStateSnapshot>;
+  playerSeek(positionMs: number): Promise<PlaybackStateSnapshot>;
+  playerSetVolume(volume: number): Promise<PlaybackStateSnapshot>;
+  playerSetMuted(muted: boolean): Promise<PlaybackStateSnapshot>;
+  playerSetOutputDevice(deviceId: string | null): Promise<PlaybackStateSnapshot>;
+  playerNext(): Promise<PlayerStateView>;
+  playerPrevious(): Promise<PlayerStateView>;
+  playerSetRepeat(mode: RepeatMode): Promise<QueueSnapshot>;
+  playerSetShuffle(shuffle: boolean): Promise<QueueSnapshot>;
+  playerListOutputDevices(): Promise<Array<{ id: string | null; name: string }>>;
 }
 
 function realBridge(): IpcBridge {
@@ -33,6 +56,33 @@ function realBridge(): IpcBridge {
     settingsGet: () => invoke<SettingValues>("settings_get"),
     libraryListRoots: () => invoke<LibraryRoot[]>("library_list_roots"),
     providersList: () => invoke<ProviderInfo[]>("providers_list"),
+    playerGetState: () => invoke<PlayerStateView>("player_get_state"),
+    playerGetQueue: () => invoke<QueueSnapshot>("player_get_queue"),
+    playerLoad: (trackId, startMs, autoplay) =>
+      invoke<PlaybackStateSnapshot>("player_load", {
+        trackId,
+        startMs: startMs ?? 0,
+        autoplay: autoplay ?? true,
+      }),
+    playerPlay: () => invoke<PlaybackStateSnapshot>("player_play"),
+    playerPause: () => invoke<PlaybackStateSnapshot>("player_pause"),
+    playerStop: () => invoke<PlaybackStateSnapshot>("player_stop"),
+    playerSeek: (positionMs) =>
+      invoke<PlaybackStateSnapshot>("player_seek", { positionMs }),
+    playerSetVolume: (volume) =>
+      invoke<PlaybackStateSnapshot>("player_set_volume", { volume }),
+    playerSetMuted: (muted) =>
+      invoke<PlaybackStateSnapshot>("player_set_muted", { muted }),
+    playerSetOutputDevice: (deviceId) =>
+      invoke<PlaybackStateSnapshot>("player_set_output_device", { deviceId }),
+    playerNext: () => invoke<PlayerStateView>("player_next"),
+    playerPrevious: () => invoke<PlayerStateView>("player_previous"),
+    playerSetRepeat: (mode) =>
+      invoke<QueueSnapshot>("player_set_repeat", { mode }),
+    playerSetShuffle: (shuffle) =>
+      invoke<QueueSnapshot>("player_set_shuffle", { shuffle }),
+    playerListOutputDevices: () =>
+      invoke<Array<{ id: string | null; name: string }>>("player_list_output_devices"),
   };
 }
 
@@ -57,6 +107,23 @@ export const ipc: IpcBridge = {
   settingsGet: () => currentBridge().settingsGet(),
   libraryListRoots: () => currentBridge().libraryListRoots(),
   providersList: () => currentBridge().providersList(),
+  playerGetState: () => currentBridge().playerGetState(),
+  playerGetQueue: () => currentBridge().playerGetQueue(),
+  playerLoad: (trackId, startMs, autoplay) =>
+    currentBridge().playerLoad(trackId, startMs, autoplay),
+  playerPlay: () => currentBridge().playerPlay(),
+  playerPause: () => currentBridge().playerPause(),
+  playerStop: () => currentBridge().playerStop(),
+  playerSeek: (positionMs) => currentBridge().playerSeek(positionMs),
+  playerSetVolume: (volume) => currentBridge().playerSetVolume(volume),
+  playerSetMuted: (muted) => currentBridge().playerSetMuted(muted),
+  playerSetOutputDevice: (deviceId) =>
+    currentBridge().playerSetOutputDevice(deviceId),
+  playerNext: () => currentBridge().playerNext(),
+  playerPrevious: () => currentBridge().playerPrevious(),
+  playerSetRepeat: (mode) => currentBridge().playerSetRepeat(mode),
+  playerSetShuffle: (shuffle) => currentBridge().playerSetShuffle(shuffle),
+  playerListOutputDevices: () => currentBridge().playerListOutputDevices(),
 };
 
 /** Normalize unknown rejected values into the contract `ApiError` shape. */

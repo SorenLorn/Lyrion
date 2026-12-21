@@ -270,7 +270,7 @@ sequenceDiagram
     U-->>U: 忽略该事件，保持 20s 视图
 ```
 
-**规则**：前端丢弃 `epoch` 小于当前已知值的任何事件（§4 IPC 契约）。旧 Epoch 的进度/状态事件一律不消费，杜绝旧曲污染。
+**规则**：前端在事件监听层应用 §4 IPC 契约规则：丢弃 `epoch` 小于已知值的任意事件；同一 `epoch` 下丢弃 `revision` 更小的 `player:state` 快照；`requestId` 仅用于关联操作，不作为全局新鲜度闸门。后端保证旧 epoch 事件保留原 `requestId`，不会被重标为新请求。
 
 ---
 
@@ -289,17 +289,27 @@ sequenceDiagram
 sequenceDiagram
     participant App as Tauri 应用
     participant P as PlayerService
+    participant L as PlayerService 事件循环
     participant E as AudioEngine
 
-    App->>P: 请求关闭
-    P->>E: Shutdown
-    E->>E: 停播放、取消解码、关闭后端
-    E-->>P: 控制线程退出（≤1500ms，超时 detach）
-    P->>P: 停止自身事件循环，退出线程
+    App->>P: PlayerService::shutdown()
+    P->>P: shutdown_flag = true
+    P->>L: try_send(Shutdown) 非阻塞引导（通道满也可忽略）
+    Note over L: 循环每轮检查 shutdown_flag；<br/>若正在等引擎命令 ack，最多 5 s 返回
+    L-->>P: loop_done 完成信号（≤ 6 s 等待）
+    P->>L: join()（收到完成信号后）
+    P->>E: AudioEngine::shutdown()
+    E-->>P: 引擎控制线程退出（≤1500 ms，超时 detach）
     App->>App: 正常退出
 ```
 
-**规则**：先停引擎（`AudioEngine::shutdown` 已实现有界等待 + 超时 detach），再停 PlayerService。两者都有超时保护，**退出不卡死**。PlayerService 在引擎关闭期间不再发命令、不再发事件。
+**规则（M2-C.1 修订）**：
+
+1. 先通过共享原子 `shutdown_flag` 标记退出，并用**非阻塞** `try_send(Shutdown)` 引导；即使命令通道已满，循环也会在下一轮检查中退出，不会无限等待发送。
+2. `PlayerService` 最多等待 `PLAYER_LOOP_SHUTDOWN_TIMEOUT = 6 s` 的循环完成信号（覆盖一次在途引擎命令 ack 的 5 s 超时 + 200 ms tick）；收到后正常 `join()`；仅在超时警告后 detach，并仍会调用 `AudioEngine::shutdown()` 释放音频设备。
+3. 循环退出后调用 `AudioEngine::shutdown()`；引擎自身有界等待（命令 ack 超时最多 5 s + 控制线程退出等待 1.5 s，超时才 detach）。
+4. 命令层 `dispatch` 使用有界 `send_timeout(COMMAND_SEND_TIMEOUT = 500 ms)`，通道满时快速返回 `AUDIO_INTERNAL`，不会无限阻塞调用方。
+5. 退出最长等待：正常情况 < 1 s；理论上界约为循环等待 6 s + 引擎关闭 ≤ 6.5 s（极端情况下）。
 
 ---
 
@@ -320,3 +330,12 @@ sequenceDiagram
 - 快速操作（连点、切歌、stop、连续 seek）均由**串行命令通道 + Epoch 机制**保证正确性，时序示例已覆盖任务要求的 7 类压力场景。
 - 迟到事件与过期事件通过 `epoch/requestId/revision` 在前端统一过滤，无旧曲污染风险。
 - **状态机设计具备进入 M2-C 编码的条件**，需与 P0 开放决策（见 `M2C_OPEN_DECISIONS.md`）一并确认。
+
+---
+
+## 9. M2-C.1 修订说明（缺陷修复后）
+
+1. **队列真正接通**：新增 `player_set_queue` 作为多曲目队列入口（解析全部曲目→替换队列→设置 `currentIndex=startIndex`→加载起始曲目）；`player_next`/`player_previous`/`TrackEnded` 自动续播均基于真实队列。`player_load` 在队列内时移动 `currentIndex`，队列外时替换为单曲队列（`context.type = "single"`），保证队列快照始终与当前曲目一致。
+2. **Shuffle 索引语义**：`currentIndex` 始终是 `items` 中的原始曲目索引；开启/关闭 Shuffle 不改变当前曲目身份，Next/Previous 按固定乱序序列在 `repeat` 规则下导航，关闭后恢复原始顺序。
+3. **事件归因**：引擎事件不再使用全局最新 `requestId`。同步命令产生的事件归因到该命令的 `requestId`；异步事件按 `epoch → requestId` 归属表归因；旧 epoch 事件保留原 `requestId`。`requestId` 只为播放影响命令递增，纯队列操作（`set_repeat`/`set_shuffle`）不递增。
+4. **退出流程**：`PlayerService` 先停自身事件循环（共享退出标志 + 非阻塞引导 + 6 s 有界等待 + 完成后 join），再停引擎（引擎自身有界等待）。命令通道满时不再阻塞退出。

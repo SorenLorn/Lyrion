@@ -1,8 +1,9 @@
 # Lyrion M2-C — IPC 契约
 
 > 阶段：M2-C 架构设计（契约设计，不实现）
+> 修订：M2-C.1（2026-12-21）补齐 `player_set_queue`、明确 Shuffle/队列索引语义、重写 RequestId/Epoch/Revision 职责与归属规则、补充前端事件订阅入口
 > 依据：现有 `TAURI_API_CONTRACT.md` 约定、`crates/lyrion-core/src/types.rs` 与 `error.rs` 实际定义
-> 配套文档：`M2C_ARCHITECTURE_DESIGN.md`、`M2C_STATE_MACHINE.md`
+> 配套文档：`M2C_ARCHITECTURE_DESIGN.md`、`M2C_STATE_MACHINE.md`、`M2C1_REVIEW_REPORT.md`
 
 ---
 
@@ -98,7 +99,11 @@
   - `AUDIO_SOURCE_NOT_FOUND`：文件已从磁盘消失（引擎层返回）。
   - `AUDIO_UNSUPPORTED_FORMAT` / `AUDIO_DECODE_FAILED`：文件存在但无法解码。
   - `AUDIO_DEVICE_UNAVAILABLE` / `AUDIO_DEVICE_LOST`：输出设备打开失败（进入 `Error` 态）。
-- **语义**：加载为**新意图**，递增 `requestId` 与引擎 `epoch`；旧曲目音频立即静音（引擎 `Load` 已实现 Epoch 切换）。**加载期间队列不自动变更**：若队列中已有曲目，`currentIndex` 保持不变直到加载成功并设置新曲目；加载失败不破坏现有队列与播放状态（若此前有播放，则保持原状并返回错误快照）。
+- **语义**：加载为**新意图**，递增 `requestId` 与引擎 `epoch`；旧曲目音频立即静音（引擎 `Load` 已实现 Epoch 切换）。队列行为：
+  - 若 `trackId` 已在当前队列中，`currentIndex` 移到该曲目，队列内容不变（新 `queue.revision`）；
+  - 若 `trackId` 不在当前队列中（队列外单曲），队列被替换为只含该曲目的单曲队列（`context = { "type": "single" }`），`currentIndex = 0`，保证队列快照与当前播放曲目一致；
+  - 曲目解析/校验失败（`NOT_FOUND`/`CONFLICT`）不修改队列与既有播放状态；
+  - 引擎级加载失败（文件缺失/设备失败）时队列已指向本次尝试加载的曲目，与引擎 `Error` 快照的 `trackId` 保持一致。
 
 #### `player_play`
 
@@ -141,19 +146,19 @@
 
 - **入参**：`{ "volume": 0.8 }`（number，必填，`0.0..=1.0`）
 - **返回**：`PlaybackStateSnapshot`
-- **语义**：设置音量并持久化到设置（`AudioSettings.volume`）。非有限值或越界返回 `VALIDATION`。
+- **语义**：设置音量并持久化到设置（`AudioSettings.volume`，经 `save_settings`）。非有限值或越界返回 `VALIDATION`。持久化失败时回滚引擎音量到修改前值并返回错误（`DB_ERROR` 等），保证内存状态与已持久化设置一致。
 
 #### `player_set_muted`
 
 - **入参**：`{ "muted": true }`（boolean，必填）
 - **返回**：`PlaybackStateSnapshot`
-- **语义**：设置静音，持久化到 `AudioSettings.muted`。
+- **语义**：设置静音，持久化到 `AudioSettings.muted`。持久化失败时回滚引擎静音状态并返回错误，保证内存状态与已持久化设置一致。
 
 #### `player_set_output_device`
 
 - **入参**：`{ "deviceId": "speaker-1" }` 或 `{ "deviceId": null }`（null = 系统默认）
 - **返回**：`PlaybackStateSnapshot`
-- **语义**：切换输出设备。引擎内部按当前状态恢复（Playing/Paused/Ready 分别恢复），期间状态可能短暂切换后由 `StateChanged` 收敛。**设备列举接口缺失**，前端在 M2-C 需先通过其他途径（或 P1 补充 `player_list_output_devices`，见 OPEN_DECISIONS O-M2C-04）获取候选设备。
+- **语义**：切换输出设备。引擎内部按当前状态恢复（Playing/Paused/Ready 分别恢复），期间状态可能短暂切换后由 `StateChanged` 收敛。候选设备通过 `player_list_output_devices` 获取。
 - **错误**：`VALIDATION`（空字符串）、`AUDIO_DEVICE_UNAVAILABLE` / `AUDIO_DEVICE_LOST`。
 
 ### 2.3 队列导航与设置
@@ -181,7 +186,28 @@
 
 - **入参**：`{ "shuffle": true }`
 - **返回**：`QueueSnapshot`
-- **语义**：开启/关闭乱序。**开启时立即对当前队列（保留 currentIndex 曲为当前）重新生成一次固定乱序序列**；关闭时恢复原顺序。乱序算法为一次性固定序列，不在每次 Next 重新随机（见 OPEN_DECISIONS O-M2C-06）。
+- **语义**：开启/关闭乱序。**开启时一次性生成固定乱序播放顺序**；`currentIndex` 始终是 `items` 中的原始曲目索引（不是乱序位置），切换 shuffle 必须保持当前曲目的 `id` 不变。关闭时恢复原始顺序（`items` 顺序），当前曲目身份不变。Next/Previous 按乱序顺序导航（`repeat` 边界规则不变）。
+
+#### `player_set_queue`
+
+- **入参**：
+
+```json
+{
+  "trackIds": ["trk_01", "trk_02", "trk_03"],
+  "context": { "type": "album", "id": "alb_01" },
+  "startIndex": 0,
+  "autoplay": true
+}
+```
+
+- `trackIds`（string[]，必填，非空）：要装入队列的曲目 ID，顺序即 `items` 顺序。
+- `context`（`QueueContext | null`，可选）：队列来源上下文（如 `album`/`playlist`/`search`/`single`）。
+- `startIndex`（number，可选，默认 0）：起始曲目在 `trackIds` 中的索引（即原始队列索引）。
+- `autoplay`（boolean，可选，默认 true）：加载起始曲目后是否立即播放（`false` → `Ready`）。
+- **返回**：`PlayerStateView`（新队列快照 + 起始曲目播放快照）。
+- **错误**：`VALIDATION`（`trackIds` 为空/含空 ID、`startIndex` 越界或为负）、`NOT_FOUND`/`CONFLICT`（任一曲目不存在或不可播放）、`AUDIO_*`（引擎加载失败）。
+- **语义**：这是 M2-C 建立多曲目队列的正式入口。PlayerService 先解析并校验全部曲目，再替换队列、设置 `currentIndex = startIndex`，然后加载起始曲目；解析/校验失败时**不修改**既有队列与播放状态。成功后 `player_next`/`player_previous`/`TrackEnded` 自动续播均基于该真实队列工作。
 
 ### 2.4 Command 一览表
 
@@ -200,9 +226,11 @@
 | `player_next` | `player_next` | — | `PlayerStateView` | 自动加载播放 |
 | `player_previous` | `player_previous` | — | `PlayerStateView` | 自动加载播放 |
 | `player_set_repeat` | `player_set_repeat` | `mode` | `QueueSnapshot` | 立即生效 |
-| `player_set_shuffle` | `player_set_shuffle` | `shuffle` | `QueueSnapshot` | 重排序列 |
+| `player_set_shuffle` | `player_set_shuffle` | `shuffle` | `QueueSnapshot` | 保持当前曲目身份 |
+| `player_set_queue` | `player_set_queue` | `trackIds, context?, startIndex?, autoplay?` | `PlayerStateView` | 建立多曲目队列 |
+| `player_list_output_devices` | `player_list_output_devices` | — | `OutputDevice[]` | 设备列举（复用 M2-A POC） |
 
-> 未列入：`player_insert_queue`、`player_remove_queue_item`、`player_clear_queue`、`player_list_output_devices`、`player_restore_queue` 等。队列编辑与设备列举在 M2-C 范围外，如需要须先补充设计并经批准（见 OPEN_DECISIONS）。
+> 未列入：`player_insert_queue`、`player_remove_queue_item`、`player_clear_queue`、`player_restore_queue` 等。队列编辑与队列持久化仍在 M2-C 范围外（见 OPEN_DECISIONS O-M2C-10）。
 
 ---
 
@@ -212,13 +240,13 @@
 
 ### 3.1 `player:state`
 
-- **触发**：播放状态发生变化（`StateChanged`），以及队列发生变化（`queue_revision` 递增）时。
+- **触发**：播放状态发生变化（引擎 `StateChanged`）；`TrackEnded` 自动续播时也由新加载产生状态事件。
 - **载荷**：`PlaybackStateSnapshot`（完整字段，含 `epoch/requestId/revision`）。
-- **用途**：前端权威状态镜像。
+- **用途**：前端权威状态镜像。队列变更通过对应命令的返回快照（`QueueSnapshot`/`PlayerStateView`）更新，`queue.revision` 单调递增；`player_load`/`player_next`/`player_previous`/`player_set_queue` 的返回均包含或对应最新队列状态。
 
 ### 3.2 `player:progress`
 
-- **触发**：引擎 `PositionTick`（1 Hz）。仅当 `status == "playing"` 且 `!buffering` 时位置前进；暂停/停止/缓冲时位置冻结（事件仍会发出但位置不变，前端插值自然停止；**可选优化**：暂停时停发 progress 事件，见 OPEN_DECISIONS O-M2C-07）。
+- **触发**：引擎 `PositionTick`（1 Hz），仅当 `status == "playing"` 时引擎才会发出 tick；暂停/停止/缓冲/空闲时不发 `player:progress`，位置已冻结。
 - **载荷**：
 
 ```json
@@ -258,6 +286,7 @@
   "details": null,
   "trackId": "trk_01",
   "epoch": 3,
+  "requestId": 17,
   "atUnixMs": 1770000000123
 }
 ```
@@ -267,38 +296,57 @@
 ### 3.5 `player:device`
 
 - **触发**：输出设备变化（引擎 `DeviceChanged`，含自动恢复后的实际设备）。
-- **载荷**：`{ "deviceId": "speaker-1", "name": "Speakers", "epoch": 3, "atUnixMs": ... }`
+- **载荷**：`{ "deviceId": "speaker-1", "name": "Speakers", "epoch": 3, "requestId": 17, "atUnixMs": ... }`
 - **用途**：设备切换/恢复后前端刷新设备显示。
 
 ### 3.6 `player:underrun`
 
 - **触发**：引擎 `Underrun`（缓冲不足）。
-- **载荷**：`{ "countDelta": 2, "epoch": 3, "atUnixMs": ... }`
+- **载荷**：`{ "countDelta": 2, "epoch": 3, "requestId": 17, "atUnixMs": ... }`
 - **语义**：**反馈型，不改状态**。用于诊断面板；播放继续（引擎填零）。
 
 ### 3.7 事件一览表
 
 | 事件 | 频率 | 载荷核心字段 | 状态影响 |
 | --- | --- | --- | --- |
-| `player:state` | 状态/队列变化时 | 完整快照（含 epoch/requestId/revision） | 权威镜像 |
-| `player:progress` | 1 Hz | positionMs/durationMs/atUnixMs/epoch | 无（位置权威源） |
+| `player:state` | 状态变化时 | 完整快照（含 epoch/requestId/revision） | 权威镜像 |
+| `player:progress` | 1 Hz（仅 Playing） | positionMs/durationMs/atUnixMs/epoch/requestId | 无（位置权威源） |
 | `player:track-ended` | 曲目结束 | trackId/epoch/requestId | 触发 next 决策 |
-| `player:error` | 出错时 | code/message/retryable/trackId/epoch | 按分类（见 §4.6） |
-| `player:device` | 设备变化 | deviceId/name/epoch | 无（反馈） |
-| `player:underrun` | 欠载时 | countDelta/epoch | 无（反馈） |
+| `player:error` | 出错时 | code/message/retryable/trackId/epoch/requestId | 按分类（见 §4.6） |
+| `player:device` | 设备变化 | deviceId/name/epoch/requestId | 无（反馈） |
+| `player:underrun` | 欠载时 | countDelta/epoch/requestId | 无（反馈） |
 
 ---
 
 ## 4. 并发与新鲜度规则（RequestId / Epoch / Revision）
 
-前端与后端共同遵守，防乱序/迟到事件污染：
+### 4.1 三者职责
 
-1. **`epoch`**：引擎每次 `Load`/Seek 递增。**前端丢弃 `epoch < 当前已知 epoch` 的任何事件**（旧曲进度/状态）。
-2. **`requestId`**：PlayerService 为每次用户意图命令递增。命令 ack 与随后的状态事件携带该值；**前端丢弃 `requestId < 当前已知 requestId` 的状态事件**（迟到的旧操作结果）。
-3. **`revision`**：`PlaybackStateSnapshot.revision` 与 `QueueSnapshot.revision` 各自单调递增，用于同 `requestId` 下事件乱序的最终判定（`revision` 更小视为过期）。
-4. **引擎内部事件**（`progress/track-ended/underrun/device`）的 `requestId` 由 PlayerService 补齐为"最近一次意图的 requestId"，`epoch` 沿用引擎值，保证前端判定一致。
-5. **命令与事件的顺序**：命令 ack 先于其触发的 `player:state` 事件到达前端是常态；前端收到 ack 后可直接用 ack 快照，随后到达的事件做增量校验。
-6. **丢弃规则实现位置**：前端在事件监听层统一过滤，业务组件不再各自判断（避免规则分散）。
+| 字段 | 职责 | 递增时机 |
+| --- | --- | --- |
+| `epoch` | 音频世代：隔离不同 PCM 数据与旧曲事件 | 引擎每次 `Load`/Seek（含自动续播/重播）切换 Epoch |
+| `requestId` | 命令归因：标识驱动本次状态变化/事件的操作 | PlayerService 对**播放影响命令**递增：`load/play/pause/stop/seek/set_volume/set_muted/set_output_device/next/previous/set_queue` 及 `TrackEnded` 自动续播。纯队列设置（`set_repeat`/`set_shuffle`）不递增 `requestId`（队列变化用 `queue.revision` 标识，避免旧 `requestId` 的进度事件被前端误判过期） |
+| `revision` | 同一 Epoch 内的状态发布顺序（引擎）与队列变更顺序（`queue.revision`） | 引擎 `publish_state` 每次状态发布递增；队列每次变更递增 |
+
+### 4.2 事件归因机制（修复“全局最新 requestId”问题）
+
+M2-C.1 之前，`PlayerLoopState::on_engine_event()` 用处理时的全局最新 `self.request_id` 标记所有事件，会把旧请求/旧 epoch 的事件错误标成新请求。现设计（无引擎 API 改动，使用现有 `AudioEvent` 携带的 `epoch` 与同步命令语义）：
+
+1. **同步命令事件**：PlayerService 在执行任何引擎命令前，先以“无归因模式”（按事件自身 epoch 查表）排空通道中已有事件，避免旧事件被计入新命令；引擎命令返回后，将该命令同步产生的引擎事件统一标记为该命令的 `requestId`，再返回 ack。
+2. **异步事件**：PlayerService 维护 `epoch → requestId` 归属表（`epoch_owners`）。每次引擎命令完成后记录当前 `epoch` 的归属；解码晚到结果（`StateChanged`）、`PositionTick`、`TrackEnded` 等携带 `epoch` 的事件按自身 `epoch` 查表归因，**旧 epoch 永远保留旧 `requestId`**。
+3. **不携带 epoch 的事件**（`Error`/`DeviceChanged`/`Underrun`）：取当前引擎快照的 `epoch` 查表归因；若查不到归属则 `requestId = 0`，不猜测最新请求。
+4. **自动续播**（`TrackEnded`）：分配新的 `requestId`，新 Epoch 归属该新请求，保证新曲事件不会因 `requestId` 偏小而异常。
+5. **`player:progress` / `player:error` / `player:device` / `player:underrun`** 载荷均带 `requestId`，与 `epoch` 一同用于前端校验。
+
+### 4.3 前端新鲜度与丢弃规则
+
+前端统一在事件监听层（`subscribePlayerEvents` 回调 / 状态层）应用；`src/lib/ipc.ts` 提供纯函数 `isStalePlaybackEvent(known, incoming)`：
+
+1. **epoch**：丢弃 `epoch < 当前已知 epoch` 的任何 `player:state` / `player:progress` / `player:track-ended` 事件（旧曲/旧 Seek 数据）。
+2. **revision**：同一 `epoch` 下丢弃 `revision < 当前已知 revision` 的 `player:state` 快照。
+3. **requestId**：用于把命令、ack 快照与随后事件关联到同一次用户操作；**不作为全局单调新鲜度闸门**（`requestId` 仅对播放影响命令递增）。
+4. **队列**：以命令返回的 `QueueSnapshot`/`PlayerStateView` 为准，按 `queue.revision` 单调更新；`player:state` 不包含队列载荷。
+5. **命令与事件的顺序**：事件可能在命令 ack 之前或之后到达；前端以 `epoch`/`revision` 判定状态新旧，以 `requestId` 关联操作。
 
 ---
 
@@ -306,18 +354,41 @@
 
 沿用现有 `IpcBridge` 模式：
 
-- `IpcBridge` 接口新增上述 14 个 Command 方法（camelCase 命名，如 `playerGetState()`、`playerLoad(args)`）。
+- `IpcBridge` 接口新增 16 个 player Command 方法（camelCase 命名，如 `playerGetState()`、`playerLoad()`、`playerSetQueue()`、`playerListOutputDevices()`）。
 - `realBridge()` 中映射到 `invoke("player_get_state", ...)` 等 snake_case 命令名。
-- 事件监听封装为 `listenPlayerState(cb)` 等辅助函数（或统一 `listenPlayerEvent(name, cb)`），统一做新鲜度过滤后再分发给业务组件。
-- `test/mockIpc.ts` 扩展为可模拟引擎事件流（含乱序/迟到场景），供前端契约测试。
+- **统一事件订阅/取消订阅入口**：`ipc.subscribePlayerEvents(handlers): Promise<PlayerUnsubscribe>` 一次注册 6 类事件（`state`/`progress`/`trackEnded`/`error`/`device`/`underrun`，对应 `PLAYER_EVENT_NAMES`），返回的 `unsubscribe()` 取消全部监听；`realBridge()` 基于 `@tauri-apps/api/event` 的 `listen` 实现，并在批量注册完成前取消时立即 unlisten。
+- **组件/后续 UI 用法**：在组件挂载或 store 初始化时调用一次，例如：
 
-**约束**：前端不得直接 `invoke` 未在 `IpcBridge` 声明的命令；不得在组件内直接访问 `@tauri-apps/api` 绕过桥接。
+```ts
+const off = await ipc.subscribePlayerEvents({
+  state: (snap) => {
+    if (isStalePlaybackEvent({ epoch: known.epoch, revision: known.revision }, snap)) return;
+    known.lastRequestId = snap.requestId;
+    // 更新权威镜像状态
+  },
+  progress: (p) => {
+    if (isStalePlaybackEvent({ epoch: known.epoch }, p)) return;
+    // 用 p.positionMs / p.atUnixMs 本地插值
+  },
+  trackEnded: /* ... */,
+  error: /* ... */,
+  device: /* ... */,
+  underrun: /* ... */,
+});
+// 卸载时：
+off();
+```
+
+- `isStalePlaybackEvent(known, incoming)` 为前端新鲜度过滤纯函数（旧 epoch 或同 epoch 更小 revision 返回 `true`）。
+- `test/mockIpc.ts` 扩展 `emitPlayerEvent(event, payload)` 以在测试中模拟 6 类事件（含乱序/迟到场景），供前端契约测试。
+
+**约束**：前端不得直接 `invoke` 未在 `IpcBridge` 声明的命令；不得在组件内直接访问 `@tauri-apps/api` 绕过桥接；事件监听必须通过 `subscribePlayerEvents` 或桥接抽象完成。
 
 ---
 
 ## 6. 契约完整性结论
 
-- 覆盖任务要求的 10 项能力：播放/暂停/恢复/停止（`player_play/pause/stop`）、加载（`player_load`）、Seek（`player_seek`）、状态查询（`player_get_state`）、当前曲与进度（快照 + `player:progress`）、队列（`player_get_queue/next/previous/set_repeat/set_shuffle`）、进度事件（`player:progress`）、错误传递（`player:error` + 命令错误）、并发与过期隔离（§4 requestId/epoch/revision）。
+- 覆盖任务要求的 10 项能力：播放/暂停/恢复/停止（`player_play/pause/stop`）、加载（`player_load`）、Seek（`player_seek`）、状态查询（`player_get_state`）、当前曲与进度（快照 + `player:progress`）、队列（`player_set_queue/get_queue/next/previous/set_repeat/set_shuffle`）、进度事件（`player:progress`）、错误传递（`player:error` + 命令错误）、并发与过期隔离（§4 requestId/epoch/revision）。
 - 复用既有 DTO 与错误码，**无重复定义、无新增错误码**；仅新增 1 个纯组合 DTO（`PlayerStateView`）。
 - 命名、时间、ID、错误格式与既有契约完全一致。
-- 未覆盖（需负责人确认后决定是否纳入 M2-C 或后续阶段）：输出设备列举、队列编辑（插入/删除/清空）、队列持久化、播放历史、歌词联动。
+- 未覆盖（需负责人确认后决定是否纳入 M2-C 或后续阶段）：队列编辑（插入/删除/清空）、队列持久化、播放历史、歌词联动。

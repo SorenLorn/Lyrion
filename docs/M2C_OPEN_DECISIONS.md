@@ -137,7 +137,7 @@
 | O-M2C-05 | P1 | 队列持久化 | M2-C 不持久化，标注未生效 | **已执行** |
 | O-M2C-06 | P1 | Shuffle 算法 | 一次性固定乱序序列 | **已执行** |
 | O-M2C-07 | P1 | 暂停时 progress 事件 | 遵循引擎，非 Playing 不发 | **已执行** |
-| O-M2C-08 | P1 | 加载失败隔离 | 不破坏既有队列/播放状态 | **已执行** |
+| O-M2C-08 | P1 | 加载失败隔离 | 不破坏既有队列/播放状态 | **已执行（M2-C.1 细化：解析/校验失败不改队列；引擎加载失败时队列指向尝试曲目以与 Error 快照一致）** |
 | O-M2C-09 | P1 | Next 加载失败处理 | 队列保持推进，进入 Error | **已执行** |
 | O-M2C-10 | P2 | 队列编辑 | 推迟 | 待确认 |
 | O-M2C-11 | P2 | 播放历史 | 推迟 | 待确认 |
@@ -150,3 +150,15 @@
 ## 6. M2-C 实施后的决策状态更新
 
 M2-C 已按上述建议方案实施完成（见 `M2C_REPORT.md`）。P0 三项与 P1 各项均已按建议落地，P2 中 O-M2C-13（重启从 Idle 开始）与 O-M2C-14（PlayerStateView DTO）已随实施完成。O-M2C-10/11/12 维持推迟。O-M2C-04 通过复用 M2-A POC 既有 `list_output_devices` 解决，未新增引擎 API。
+
+## 7. M2-C.1 缺陷修复后的决策/实现更新
+
+1. **队列加载入口（新增）**：新增 `player_set_queue` 命令作为多曲目队列的正式入口；`player_next`/`player_previous`/`TrackEnded` 自动续播已接入真实队列。`player_load` 加载队列外单曲时替换为单曲队列（`context.type="single"`），保证队列快照与当前播放曲目一致。
+2. **O-M2C-06（Shuffle）**：修复 `set_shuffle` 把播放位置写回 `currentIndex` 的索引错位；`currentIndex` 始终为 `items` 原始索引，切换 Shuffle 保持当前曲目身份，关闭恢复原顺序。
+3. **RequestId/事件归因**：改用“同步命令事件归属 + `epoch → requestId` 表”的归因机制，不再用全局最新 `requestId` 标记旧事件。详见 `M2C_IPC_CONTRACT.md` §4。
+4. **音量/静音持久化**：确认契约承诺后已补齐 `save_settings` 持久化；持久化失败时回滚引擎状态并返回错误，保证内存与已持久化设置一致。
+5. **退出流程**：`PlayerServiceHandle::dispatch` 改为有界发送（500 ms），`shutdown` 使用共享退出标志 + 非阻塞引导 + 6 s 有界等待 + 完成信号后 join，再调用 `AudioEngine::shutdown`；命令通道满载时不再无限等待。
+6. **O-M2C-08 细化**：曲目解析/校验失败（`NOT_FOUND`/`CONFLICT`）不修改队列与既有状态；引擎级加载失败（文件缺失/设备错误）时引擎进入 `Error` 并保留尝试曲目的 `trackId`，队列已指向该曲目以保持快照一致。
+7. **前端事件订阅**：新增统一 `ipc.subscribePlayerEvents(handlers)`（覆盖 6 类 `player:*` 事件，返回取消订阅函数）与 `isStalePlaybackEvent` 新鲜度辅助函数。
+
+P2 中 O-M2C-10（队列编辑）、O-M2C-11（播放历史）、O-M2C-12（歌词联动）仍未实现，维持推迟；未启动 M2-D。

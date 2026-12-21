@@ -184,13 +184,17 @@ scratch: Vec<f32>                           // 预分配，不在回调扩容
   - t17 `--start-ms 12000`：从 12000 ms 起播并 Stop；underrun=0。
   - t18 44.1 kHz 源 → 48 kHz 重采样 3 s：Ended，`rendered_frames=144000`，underrun=0。
   - t04 NVIDIA 播放：**本次运行无法验证**（设备未枚举到：`AUDIO_DEVICE_UNAVAILABLE: output device not found: H24F8`），非代码回归。
-- 10 分钟时钟漂移（44.1 kHz→48 kHz Realtek，600 s，静默渲染）：DRIFT_PLACEHOLDER。
+- 10 分钟时钟漂移回归（44.1 kHz 源 → 48 kHz Realtek，600 s，静默渲染，Release）：自然 Ended；`wall_ms=601087`（含加载约 108 ms）、`rendered_frames=28,800,000`（=600 s×48 kHz，精确）、`pos_ms=600000=duration`、`underrun_frames=0`、`stream_errors=0`、`internal_warnings=0`、`detached_decoders=0`、`callbacks=59984`、`max_cb_frames=1056`、`latency≈23.55 ms`；逻辑时钟相对渲染 PCM 漂移 0 ms，播放阶段墙钟与渲染时长差约 1 ms 量级。验证了 M2-B.1 Consumer 传输改动在 10 分钟连续播放（含每 1 s tick 与持续回调采纳/保持）下无 underrun、无流错误、无资源异常。
 
 ---
 
 ## 7. CI 结果
 
-CI_PLACEHOLDER
+- 提交：**`2e5ab58`**（`fix: make audio callback drop-free and verify zero alloc/dealloc (M2-B.1)`）已推送 `origin/main`。
+- GitHub Actions run **`50705755777` = SUCCESS**（head `2e5ab58`）：
+  - **Rust checks (Windows)** 17m07s：`Rustfmt`、`Clippy`、`Cargo test`（workspace 117 tests）、`Cargo check`、`Rust license gate`、`Cargo deny (licenses)`、`Cargo deny (bans)`、`Cargo audit` 全部 **success**。
+  - **Frontend checks** 33s：`TypeScript typecheck`、`Vitest`（4 tests）、`Vite build`、`Frontend license gate` 全部 **success**。
+- 说明：CI 仅运行自动化测试（含 `CallbackProbe` 驱动的回调分配/压力测试），不执行真实音频设备手工测试；真实设备回归见 §6。
 
 ---
 

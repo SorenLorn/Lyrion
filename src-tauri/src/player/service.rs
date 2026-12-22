@@ -1388,6 +1388,11 @@ mod tests {
         /// When set, the next `load` fails (used to exercise the auto-advance
         /// failure path deterministically). Cleared after one failed load.
         fail_next_load: AtomicBool,
+        /// One-shot failure injections for Repeat::One replay paths.
+        fail_next_seek: AtomicBool,
+        fail_next_play: AtomicBool,
+        seek_count: AtomicU64,
+        play_count: AtomicU64,
     }
 
     impl FakeEngine {
@@ -1398,11 +1403,63 @@ mod tests {
                 play_gate,
                 load_count: AtomicU64::new(0),
                 fail_next_load: AtomicBool::new(false),
+                fail_next_seek: AtomicBool::new(false),
+                fail_next_play: AtomicBool::new(false),
+                seek_count: AtomicU64::new(0),
+                play_count: AtomicU64::new(0),
             })
         }
 
         fn set_fail_next_load(&self, fail: bool) {
             self.fail_next_load.store(fail, Ordering::Relaxed);
+        }
+
+        fn set_fail_next_seek(&self, fail: bool) {
+            self.fail_next_seek.store(fail, Ordering::Relaxed);
+        }
+
+        fn set_fail_next_play(&self, fail: bool) {
+            self.fail_next_play.store(fail, Ordering::Relaxed);
+        }
+
+        /// Mutate the authoritative snapshot without emitting an engine event
+        /// and without clearing `error_revision`. Used to simulate snapshot
+        /// error state whose critical Error event was lost, or an error clear.
+        fn mutate_silent<F: FnOnce(&mut PlaybackStateSnapshot)>(&self, apply: F) {
+            let mut guard = self.state.lock().unwrap();
+            apply(&mut guard);
+        }
+
+        /// Record an error the way the real engine's `set_error` +
+        /// `publish_state` does: bump revision, pin `error_revision` to it,
+        /// optionally update status, and emit only a `StateChanged` event
+        /// (never a critical `Error` event).
+        fn record_snapshot_error(
+            &self,
+            request_id: Option<u64>,
+            error: ApiError,
+            status: Option<PlaybackStatus>,
+        ) -> PlaybackStateSnapshot {
+            let mut guard = self.state.lock().unwrap();
+            guard.revision = guard.revision.wrapping_add(1);
+            guard.error_revision = Some(guard.revision);
+            guard.error = Some(error);
+            guard.request_id = request_id;
+            if let Some(status) = status {
+                guard.status = status;
+            }
+            let snapshot = guard.clone();
+            drop(guard);
+            let meta = AudioEventMeta {
+                epoch: snapshot.epoch,
+                revision: snapshot.revision,
+                request_id: snapshot.request_id,
+            };
+            let _ = self.events.send(AudioEvent {
+                meta,
+                kind: AudioEventKind::StateChanged(snapshot.clone()),
+            });
+            snapshot
         }
 
         fn mutate<F: FnOnce(&mut PlaybackStateSnapshot)>(
@@ -1471,6 +1528,16 @@ mod tests {
             if let Some(gate) = &self.play_gate {
                 gate.wait();
             }
+            self.play_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail_next_play.swap(false, Ordering::Relaxed) {
+                let error = AudioError::stream_error("injected repeat-one play failure");
+                let _ = self.record_snapshot_error(
+                    request_id,
+                    error.to_api_error(),
+                    Some(PlaybackStatus::Error),
+                );
+                return Err(error);
+            }
             self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Playing;
             });
@@ -1493,9 +1560,16 @@ mod tests {
         }
 
         fn seek(&self, position_ms: u64, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.seek_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail_next_seek.swap(false, Ordering::Relaxed) {
+                let error = AudioError::seek_unsupported("injected seek failure");
+                let _ = self.record_snapshot_error(request_id, error.to_api_error(), None);
+                return Err(error);
+            }
             self.mutate(request_id, |snap| {
                 snap.epoch += 1;
                 snap.position_ms = position_ms;
+                snap.status = PlaybackStatus::Seeking;
             });
             Ok(())
         }
@@ -2645,6 +2719,655 @@ mod tests {
         let state = rig.handle.get_state().unwrap();
         assert_eq!(state.playback.track_id.as_deref(), Some("b"));
         assert_eq!(state.queue.current_index, Some(1));
+
+        rig.shutdown();
+    }
+
+    // ---------- P1-2: Error dedup/compensation & Repeat::One failure paths ----------
+    // Covers docs/M2C3_DESIGN.md §4.3.3/§4.3.4, §8.1.4 and docs/M2C3_SECOND_REVIEW.md P1-2.
+    // Deterministic: events/snapshots are injected before a synchronous command
+    // (get_state) wakes the loop, which drains events then reconciles the snapshot.
+
+    fn error_event(
+        epoch: u64,
+        revision: u64,
+        request_id: Option<u64>,
+        track_id: Option<&str>,
+        code: ApiErrorCode,
+        message: &str,
+    ) -> AudioEvent {
+        AudioEvent {
+            meta: AudioEventMeta {
+                epoch,
+                revision,
+                request_id,
+            },
+            kind: AudioEventKind::Error {
+                error: AudioError::new(code, message),
+                track_id: track_id.map(str::to_string),
+            },
+        }
+    }
+
+    /// Simulate a snapshot error whose critical Error event was lost (no event).
+    fn set_snapshot_error(
+        engine: &FakeEngine,
+        code: ApiErrorCode,
+        message: &str,
+        error_revision: u64,
+        status: PlaybackStatus,
+    ) {
+        engine.mutate_silent(|snap| {
+            snap.error = Some(ApiError::new(code, message));
+            snap.error_revision = Some(error_revision);
+            snap.status = status;
+        });
+    }
+
+    /// Simulate the engine clearing its error.
+    fn clear_snapshot_error(engine: &FakeEngine) {
+        engine.mutate_silent(|snap| {
+            snap.error = None;
+            snap.error_revision = None;
+            snap.status = PlaybackStatus::Playing;
+        });
+    }
+
+    #[test]
+    fn error_event_normal_delivery_emits_single_player_error() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        rig.engine.push_event(error_event(
+            1,
+            11,
+            Some(1),
+            Some("a"),
+            ApiErrorCode::AudioDecodeFailed,
+            "decode failed",
+        ));
+        rig.handle.get_state().unwrap();
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "exactly one player:error");
+        assert_eq!(errors[0]["code"], "AUDIO_DECODE_FAILED");
+        assert_eq!(errors[0]["message"], "decode failed");
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["revision"], 11);
+        assert_eq!(errors[0]["requestId"], 1);
+
+        // Another reconcile round must not re-announce the same event.
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn error_event_lost_compensated_from_snapshot_error() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        set_snapshot_error(
+            &rig.engine,
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+            7,
+            PlaybackStatus::Error,
+        );
+
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "compensated exactly one player:error");
+        assert_eq!(errors[0]["code"], "AUDIO_DECODE_FAILED");
+        assert_eq!(errors[0]["message"], "decode boom");
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["revision"], 7);
+        assert_eq!(errors[0]["requestId"], 1);
+
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+        rig.shutdown();
+    }
+
+    #[test]
+    fn snapshot_error_before_late_error_event_no_duplicate() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        set_snapshot_error(
+            &rig.engine,
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+            7,
+            PlaybackStatus::Error,
+        );
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+
+        // The late Error event matches the compensated ErrorSig and is deduped.
+        rig.engine.push_event(error_event(
+            1,
+            7,
+            Some(1),
+            Some("a"),
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+        ));
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "late event must not duplicate");
+        assert_eq!(errors[0]["revision"], 7);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn error_event_before_snapshot_error_no_duplicate() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        rig.engine.push_event(error_event(
+            1,
+            7,
+            Some(1),
+            Some("a"),
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+        ));
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+
+        // Snapshot later carries the same error at the same error_revision.
+        set_snapshot_error(
+            &rig.engine,
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+            7,
+            PlaybackStatus::Error,
+        );
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "snapshot compensation must not duplicate");
+        assert_eq!(errors[0]["revision"], 7);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn duplicate_error_event_same_signature_emitted_once() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        for _ in 0..2 {
+            rig.engine.push_event(error_event(
+                1,
+                7,
+                Some(1),
+                Some("a"),
+                ApiErrorCode::AudioDecodeFailed,
+                "decode boom",
+            ));
+        }
+        rig.handle.get_state().unwrap();
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "duplicate ErrorSig must be deduped");
+        assert_eq!(errors[0]["revision"], 7);
+        assert_eq!(errors[0]["trackId"], "a");
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn errors_across_epochs_are_not_merged() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.next().unwrap();
+
+        rig.engine.push_event(error_event(
+            1,
+            7,
+            Some(1),
+            Some("a"),
+            ApiErrorCode::AudioDecodeFailed,
+            "same message",
+        ));
+        rig.engine.push_event(error_event(
+            2,
+            7,
+            Some(2),
+            Some("b"),
+            ApiErrorCode::AudioDecodeFailed,
+            "same message",
+        ));
+        rig.handle.get_state().unwrap();
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 2, "epoch is part of ErrorSig");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["requestId"], 1);
+        assert_eq!(errors[1]["epoch"], 2);
+        assert_eq!(errors[1]["trackId"], "b");
+        assert_eq!(errors[1]["requestId"], 2);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn late_old_epoch_error_keeps_origin_track_id_and_does_not_pollute_current() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.next().unwrap();
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+
+        // A's decode failure arrives after the user moved to B (epoch 2).
+        rig.engine.push_event(error_event(
+            1,
+            42,
+            Some(1),
+            Some("a"),
+            ApiErrorCode::AudioDecodeFailed,
+            "a decode failed",
+        ));
+        rig.handle.get_state().unwrap();
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["trackId"], "a", "origin track preserved");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["revision"], 42);
+        assert_eq!(errors[0]["requestId"], 1);
+
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(state.playback.epoch, 2);
+        assert_eq!(state.queue.current_index, Some(1));
+        assert!(state.playback.error.is_none());
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn cleared_error_allows_new_error_at_new_revision_without_suppression() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        set_snapshot_error(
+            &rig.engine,
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+            10,
+            PlaybackStatus::Error,
+        );
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+
+        // Error clears; no event is produced.
+        clear_snapshot_error(&rig.engine);
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 1);
+
+        // Same code/message recurs at a new error_revision.
+        set_snapshot_error(
+            &rig.engine,
+            ApiErrorCode::AudioDecodeFailed,
+            "decode boom",
+            15,
+            PlaybackStatus::Error,
+        );
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 2, "new error_revision must not be suppressed");
+        assert_eq!(errors[1]["revision"], 15);
+        assert_eq!(errors[1]["epoch"], 1);
+        assert_eq!(errors[1]["trackId"], "a");
+        assert_eq!(errors[1]["code"], "AUDIO_DECODE_FAILED");
+
+        // An unrelated snapshot revision bump carrying the same error_revision
+        // must not re-announce the error.
+        rig.engine.mutate_silent(|snap| {
+            snap.revision += 1;
+        });
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:error").len(), 2);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn sync_validation_command_failure_reports_one_error_per_request() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        let err = rig.handle.set_volume(-1.0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert!(rig.engine.snapshot().error.is_none());
+
+        // Extra reconcile round must not duplicate the command error.
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "exactly one player:error per request");
+        assert_eq!(errors[0]["code"], "VALIDATION");
+        assert_eq!(errors[0]["requestId"], 2);
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+
+        // A different request id is allowed to announce the same failure.
+        let err = rig.handle.set_volume(-2.0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[1]["requestId"], 3);
+        assert_eq!(errors[1]["code"], "VALIDATION");
+        assert_eq!(errors[1]["trackId"], "a");
+        assert!((rig.engine.snapshot().volume - 1.0).abs() < 1e-6);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn sync_engine_command_failure_shares_dedup_with_snapshot_compensation() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        rig.engine.set_fail_next_seek(true);
+        let err = rig.handle.seek(0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::AudioSeekUnsupported);
+        let snap = rig.engine.snapshot();
+        assert_eq!(
+            snap.status,
+            PlaybackStatus::Playing,
+            "seek failure keeps status"
+        );
+        let error_revision = snap.error_revision.expect("engine recorded error_revision");
+
+        // Reconcile observes the same snapshot error; shared ErrorSig dedups it.
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "command failure and compensation dedup");
+        assert_eq!(errors[0]["code"], "AUDIO_SEEK_UNSUPPORTED");
+        assert_eq!(errors[0]["message"], "injected seek failure");
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["requestId"], 2);
+        assert_eq!(errors[0]["revision"], serde_json::json!(error_revision));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn sync_command_failure_attribution_by_error_type() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+
+        // 1) Pure validation failure (no snapshot error) -> command error key.
+        let err = rig.handle.set_volume(-1.0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+
+        // 2) Engine rejection recorded in snapshot.error -> shared ErrorSig.
+        rig.engine.set_fail_next_seek(true);
+        let err = rig.handle.seek(0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::AudioSeekUnsupported);
+        let error_revision = rig
+            .engine
+            .snapshot()
+            .error_revision
+            .expect("seek failure recorded error_revision");
+        clear_snapshot_error(&rig.engine);
+
+        // 3) Engine internal failure on load. The queue was already moved to
+        // "b", but trackId must come from the engine snapshot ("a"), never
+        // from the queue.
+        rig.engine.set_fail_next_load(true);
+        let err = rig.handle.load("b", 0, true).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::AudioInternal);
+        let queue = rig.handle.get_queue().unwrap();
+        assert_eq!(queue.current_index, Some(1));
+        assert_eq!(queue.items[1].id, "b");
+        assert_eq!(rig.engine.snapshot().track_id.as_deref(), Some("a"));
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 3, "one error per failed command");
+
+        assert_eq!(errors[0]["code"], "VALIDATION");
+        assert_eq!(errors[0]["requestId"], 2);
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+
+        assert_eq!(errors[1]["code"], "AUDIO_SEEK_UNSUPPORTED");
+        assert_eq!(errors[1]["requestId"], 3);
+        assert_eq!(errors[1]["trackId"], "a");
+        assert_eq!(errors[1]["epoch"], 1);
+        assert_eq!(errors[1]["revision"], serde_json::json!(error_revision));
+
+        assert_eq!(errors[2]["code"], "AUDIO_INTERNAL");
+        assert_eq!(errors[2]["requestId"], 4);
+        assert_eq!(
+            errors[2]["trackId"], "a",
+            "trackId from engine snapshot, not queue"
+        );
+        assert_eq!(errors[2]["epoch"], 1);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn resolve_track_failure_returns_err_without_player_error_event() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        // Current implementation follows the narrow reading of design §4.2.8:
+        // resolution/validation failures return Err only and do not synthesize
+        // player:error. This locks current behavior and records the P2-3
+        // contract ambiguity (see docs/M2C3_P1_2_TEST_REPORT.md).
+        let err = rig.handle.load("missing", 0, true).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::NotFound);
+        let err = rig
+            .handle
+            .set_queue(&ids(&["missing"]), None, Some(0), true)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::NotFound);
+        let err = rig
+            .handle
+            .set_queue(&ids(&["a"]), None, Some(3), true)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+
+        rig.handle.get_state().unwrap();
+        assert_eq!(
+            rig.sink.events_named("player:error").len(),
+            0,
+            "resolve/validation failures currently emit no player:error"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("a"));
+        assert_eq!(state.queue.current_index, Some(0));
+        assert_eq!(state.queue.items.len(), 1);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn repeat_one_seek_failure_reports_error_and_stays_ended() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_repeat(RepeatMode::One).unwrap();
+        mark_engine_ended(&rig.engine);
+        rig.engine.set_fail_next_seek(true);
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(
+            wait_until(
+                || rig.sink.events_named("player:error").len() == 1,
+                Duration::from_secs(2)
+            ),
+            "repeat-one seek failure did not report an error"
+        );
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "exactly one player:error");
+        assert_eq!(errors[0]["code"], "AUDIO_SEEK_UNSUPPORTED");
+        assert_eq!(errors[0]["message"], "injected seek failure");
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 1);
+        assert_eq!(errors[0]["requestId"], 2, "replay request id");
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+
+        assert_eq!(rig.engine.seek_count.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rig.engine.play_count.load(Ordering::Relaxed),
+            0,
+            "no play after seek failure"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "repeat-one must not load"
+        );
+
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.status, PlaybackStatus::Ended);
+        assert_eq!(state.playback.track_id.as_deref(), Some("a"));
+        assert_eq!(state.playback.epoch, 1);
+        assert_eq!(state.queue.current_index, Some(0));
+        assert_eq!(state.queue.items.len(), 1);
+        let snap = rig.engine.snapshot();
+        assert_eq!(
+            errors[0]["revision"],
+            serde_json::json!(snap.error_revision.expect("seek error revision"))
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn repeat_one_play_failure_reports_error_and_exposes_error_state() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_repeat(RepeatMode::One).unwrap();
+        mark_engine_ended(&rig.engine);
+        rig.engine.set_fail_next_play(true);
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(
+            wait_until(
+                || rig.sink.events_named("player:error").len() == 1,
+                Duration::from_secs(2)
+            ),
+            "repeat-one play failure did not report an error"
+        );
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1, "exactly one player:error");
+        assert_eq!(errors[0]["code"], "AUDIO_STREAM_ERROR");
+        assert_eq!(errors[0]["message"], "injected repeat-one play failure");
+        assert_eq!(errors[0]["trackId"], "a");
+        assert_eq!(errors[0]["epoch"], 2, "seek advanced the playback epoch");
+        assert_eq!(
+            errors[0]["requestId"], 2,
+            "seek and play share one replay request id"
+        );
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+
+        assert_eq!(rig.engine.seek_count.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.engine.play_count.load(Ordering::Relaxed), 1);
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 1);
+
+        let state = rig.handle.get_state().unwrap();
+        let snap = rig.engine.snapshot();
+        assert_eq!(state.playback, snap, "snapshot is authoritative");
+        assert_eq!(state.playback.status, PlaybackStatus::Error);
+        assert_eq!(state.playback.track_id.as_deref(), Some("a"));
+        assert_eq!(state.playback.epoch, 2);
+        assert_eq!(state.queue.current_index, Some(0));
+        assert_eq!(state.queue.items.len(), 1);
+        assert_eq!(
+            errors[0]["revision"],
+            serde_json::json!(snap.error_revision.expect("play error revision"))
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn repeat_one_failure_does_not_retry_reannounce_or_advance_queue() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_repeat(RepeatMode::One).unwrap();
+        mark_engine_ended(&rig.engine);
+        rig.engine.set_fail_next_seek(true);
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(wait_until(
+            || rig.sink.events_named("player:error").len() == 1,
+            Duration::from_secs(2)
+        ));
+
+        // Several extra loop rounds must not retry the replay, re-announce the
+        // error/track-ended, or advance the queue.
+        for _ in 0..5 {
+            let state = rig.handle.get_state().unwrap();
+            assert_eq!(state.queue.current_index, Some(0));
+            assert_eq!(state.playback.track_id.as_deref(), Some("a"));
+        }
+
+        assert_eq!(
+            rig.engine.seek_count.load(Ordering::Relaxed),
+            1,
+            "no seek retry"
+        );
+        assert_eq!(
+            rig.engine.play_count.load(Ordering::Relaxed),
+            0,
+            "no play retry"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "no queue advance"
+        );
+        assert_eq!(
+            rig.sink.events_named("player:error").len(),
+            1,
+            "no error storm"
+        );
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "no re-announce"
+        );
+        let q = rig.handle.get_queue().unwrap();
+        assert_eq!(q.items.len(), 2);
+        assert_eq!(q.current_index, Some(0));
 
         rig.shutdown();
     }

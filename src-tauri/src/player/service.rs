@@ -1385,6 +1385,9 @@ mod tests {
         events: Sender<AudioEvent>,
         play_gate: Option<Arc<PlayGate>>,
         load_count: AtomicU64,
+        /// When set, the next `load` fails (used to exercise the auto-advance
+        /// failure path deterministically). Cleared after one failed load.
+        fail_next_load: AtomicBool,
     }
 
     impl FakeEngine {
@@ -1394,7 +1397,12 @@ mod tests {
                 events,
                 play_gate,
                 load_count: AtomicU64::new(0),
+                fail_next_load: AtomicBool::new(false),
             })
+        }
+
+        fn set_fail_next_load(&self, fail: bool) {
+            self.fail_next_load.store(fail, Ordering::Relaxed);
         }
 
         fn mutate<F: FnOnce(&mut PlaybackStateSnapshot)>(
@@ -1440,6 +1448,9 @@ mod tests {
             request_id: Option<u64>,
         ) -> Result<(), AudioError> {
             self.load_count.fetch_add(1, Ordering::Relaxed);
+            if self.fail_next_load.swap(false, Ordering::Relaxed) {
+                return Err(AudioError::internal("injected auto-advance load failure"));
+            }
             self.mutate(request_id, |snap| {
                 snap.epoch += 1;
                 snap.track_id = track_id;
@@ -2124,6 +2135,513 @@ mod tests {
         assert_eq!(ended[0]["trackId"], "a");
         assert_eq!(ended[0]["requestId"], 1);
 
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(state.queue.current_index, Some(1));
+
+        rig.shutdown();
+    }
+
+    // ---------- P1-1: TrackEnded deterministic compensation & idempotency ----------
+    // Covers docs/M2C3_DESIGN.md §4.2.6 and docs/M2C3_SECOND_REVIEW.md P1-1.
+    // All tests are deterministic: engine events/snapshots are injected before
+    // waking the loop via a synchronous command (get_state), which drains
+    // events and runs reconcile_snapshot in a fixed order.
+
+    /// Construct a TrackEnded engine event with explicit provenance.
+    fn track_ended(
+        epoch: u64,
+        revision: u64,
+        request_id: Option<u64>,
+        track_id: &str,
+    ) -> AudioEvent {
+        AudioEvent {
+            meta: AudioEventMeta {
+                epoch,
+                revision,
+                request_id,
+            },
+            kind: AudioEventKind::TrackEnded {
+                track_id: Some(track_id.to_string()),
+            },
+        }
+    }
+
+    /// Mark the authoritative engine snapshot as Ended (keeps current epoch/track).
+    fn mark_engine_ended(engine: &FakeEngine) {
+        engine.mutate(Some(1), |snap| {
+            snap.status = PlaybackStatus::Ended;
+        });
+    }
+
+    #[test]
+    fn track_ended_normal_delivery_advances_exactly_once() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|v| v.playback.track_id.as_deref() == Some("b"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "auto-advance did not load the next item"
+        );
+
+        let ended = rig.sink.events_named("player:track-ended");
+        assert_eq!(ended.len(), 1, "exactly one track-ended");
+        assert_eq!(ended[0]["trackId"], "a");
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "initial load + exactly one advance"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(state.queue.current_index, Some(1));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn track_ended_event_lost_compensated_from_ended_snapshot() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+
+        // Critical TrackEnded event is lost; the authoritative snapshot is
+        // Ended. Compensation must discover it and advance.
+        mark_engine_ended(&rig.engine);
+
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|v| v.playback.track_id.as_deref() == Some("b"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "snapshot compensation did not advance"
+        );
+
+        let ended = rig.sink.events_named("player:track-ended");
+        assert_eq!(ended.len(), 1, "synthesized exactly one track-ended");
+        assert_eq!(ended[0]["trackId"], "a");
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn snapshot_ended_before_late_track_ended_event_no_double_advance() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+
+        // Snapshot is authoritative Ended first; compensation advances to "b"
+        // (epoch 2) and marks the ended key.
+        mark_engine_ended(&rig.engine);
+        assert!(wait_until(
+            || rig
+                .handle
+                .get_state()
+                .map(|v| v.playback.track_id.as_deref() == Some("b"))
+                .unwrap_or(false),
+            Duration::from_secs(2)
+        ));
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+
+        // Late TrackEnded event for the already-processed epoch-1 ending.
+        rig.engine.push_event(track_ended(1, 50, Some(1), "a"));
+        rig.handle.get_state().unwrap();
+
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "late event must not re-announce"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "late event must not re-advance"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn track_ended_event_before_snapshot_no_double_advance() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        // Event is queued first; the authoritative snapshot also becomes Ended.
+        // The event path marks the key before reconcile runs, so the snapshot
+        // compensation must not process the same ending twice.
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        mark_engine_ended(&rig.engine);
+        rig.handle.get_state().unwrap();
+
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "event and snapshot must not both announce"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "single-item queue must not advance"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn duplicate_track_ended_event_processed_once() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(wait_until(
+            || rig
+                .handle
+                .get_state()
+                .map(|v| v.playback.track_id.as_deref() == Some("b"))
+                .unwrap_or(false),
+            Duration::from_secs(2)
+        ));
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "duplicate must be deduped"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "duplicate must not re-advance"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn stale_epoch_track_ended_does_not_advance_current() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+
+        // User advances to "b" (epoch 2).
+        rig.handle.next().unwrap();
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+
+        // Late TrackEnded for the old epoch-1 "a" generation.
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        rig.handle.get_state().unwrap();
+
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            0,
+            "stale epoch must be ignored"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "stale epoch must not advance"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(state.queue.current_index, Some(1));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn recent_ended_set_capacity_eviction_behavior() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        // Fill the bounded RecentEndedSet (capacity 64) with 64 distinct keys.
+        // Single-item queue + Repeat::Off: no advance, only key marking.
+        for i in 0..64u64 {
+            rig.engine
+                .push_event(track_ended(1, i + 1, Some(1), &format!("k{i}")));
+        }
+        rig.handle.get_state().unwrap();
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 64);
+
+        // Duplicate of the most recent key is still in the set: deduped.
+        rig.engine.push_event(track_ended(1, 65, Some(1), "k63"));
+        rig.handle.get_state().unwrap();
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            64,
+            "in-set duplicate must be deduped"
+        );
+
+        // A new distinct key evicts the oldest (k0) via FIFO.
+        rig.engine.push_event(track_ended(1, 66, Some(1), "k64"));
+        rig.handle.get_state().unwrap();
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            65,
+            "new key must be announced after eviction"
+        );
+
+        // k0 was evicted, so a duplicate of it is treated as new again.
+        rig.engine.push_event(track_ended(1, 67, Some(1), "k0"));
+        rig.handle.get_state().unwrap();
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            66,
+            "evicted key is reprocessed as new"
+        );
+
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "no advances throughout"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn repeat_one_track_ended_replays_current_track() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_repeat(RepeatMode::One).unwrap();
+
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|v| v.playback.epoch == 2)
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "repeat-one replay did not seek+play"
+        );
+
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(
+            state.playback.track_id.as_deref(),
+            Some("a"),
+            "repeat-one replays the same track"
+        );
+        assert_eq!(state.playback.epoch, 2, "replay advanced epoch via seek");
+        assert_eq!(state.playback.status, PlaybackStatus::Playing);
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "repeat-one must not load a new track"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn repeat_all_track_ended_wraps_at_queue_end() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_repeat(RepeatMode::All).unwrap();
+
+        // Advance to "b" (last item, index 1, epoch 2).
+        rig.handle.next().unwrap();
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+
+        // TrackEnded on "b" wraps to the first item "a".
+        rig.engine.push_event(track_ended(2, 1, Some(2), "b"));
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|v| v.playback.track_id.as_deref() == Some("a"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "repeat-all did not wrap to the first item"
+        );
+
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            3,
+            "wrap loaded the first item"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("a"));
+        assert_eq!(state.queue.current_index, Some(0));
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn shuffle_track_ended_advances_in_shuffled_order() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+        rig.handle.set_shuffle(true).unwrap();
+        // Repeat::All guarantees the shuffled next is always a different item,
+        // so the advance is deterministic regardless of the random permutation.
+        rig.handle.set_repeat(RepeatMode::All).unwrap();
+
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|v| v.playback.track_id.as_deref() != Some("a"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "shuffle did not advance"
+        );
+
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "exactly one auto-advance"
+        );
+
+        let state = rig.handle.get_state().unwrap();
+        let next_id = state.playback.track_id.clone().unwrap();
+        assert_ne!(next_id.as_str(), "a", "advanced to a different track");
+        let q = rig.handle.get_queue().unwrap();
+        assert!(q.items.iter().any(|t| t.id == next_id));
+        assert!(state.queue.current_index.is_some());
+        assert_eq!(
+            q.items[state.queue.current_index.unwrap() as usize].id,
+            next_id
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn track_ended_with_empty_queue_is_safe() {
+        let rig = start_rig(&["a"]);
+        // No set_queue: the in-memory queue is empty (current_index None).
+        rig.engine.push_event(track_ended(0, 0, None, "a"));
+        rig.handle.get_state().unwrap();
+
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "ending is announced even with an empty queue"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            0,
+            "empty queue must not advance"
+        );
+        let q = rig.handle.get_queue().unwrap();
+        assert!(q.items.is_empty());
+        assert_eq!(q.current_index, None);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn auto_advance_failure_marks_ended_and_reports_error_without_retry() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 1);
+
+        // Inject a load failure for the auto-advance of "b".
+        rig.engine.set_fail_next_load(true);
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+
+        assert!(
+            wait_until(
+                || rig.sink.events_named("player:error").len() == 1,
+                Duration::from_secs(2)
+            ),
+            "auto-advance failure did not report an error"
+        );
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "one advance attempt"
+        );
+
+        // The ended key is marked; reconcile must not retry the advance.
+        rig.handle.get_state().unwrap();
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "no retry storm"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "no second advance attempt"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn user_load_before_track_ended_preserves_user_intent() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+
+        // User loads "b" directly, advancing the epoch before any ending is
+        // processed.
+        rig.handle.load("b", 0, true).unwrap();
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+
+        // The old epoch-1 ending for "a" arrives late.
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        rig.handle.get_state().unwrap();
+
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            0,
+            "stale ending must not be announced"
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "no auto-advance over user intent"
+        );
         let state = rig.handle.get_state().unwrap();
         assert_eq!(state.playback.track_id.as_deref(), Some("b"));
         assert_eq!(state.queue.current_index, Some(1));

@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "p13_seed"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lyrion-core = { path = "../../../crates/lyrion-core" }
+lyrion-db = { path = "../../../crates/lyrion-db" }

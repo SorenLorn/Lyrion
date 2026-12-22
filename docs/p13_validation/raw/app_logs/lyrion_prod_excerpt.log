@@ -1,0 +1,19 @@
+2026-12-22T08:28:55.234798Z  INFO Lyrion host started (M2-C: audio engine and player service initialized) data_dir=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod db_path=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod\lyrion.db schema_version=1
+2026-12-22T08:28:55.411140Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:09.703414Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:19.129461Z ERROR probe reached EOF at 4096 bytes
+2026-12-22T08:29:22.990003Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.990587Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.990744Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.995495Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.995758Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.996021Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.000012Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.000785Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.003149Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.007248Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.009943Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.011550Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.012376Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.016561Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.018017Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1

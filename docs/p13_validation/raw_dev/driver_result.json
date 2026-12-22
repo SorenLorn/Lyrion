@@ -1,0 +1,99 @@
+{
+  "startedAt": "2026-12-22T08:22:13.589Z",
+  "port": 9222,
+  "validationUrl": "http://localhost:5173/scripts/p13_validation/web/p13.html",
+  "phasesObserved": [
+    {
+      "phase": "boot",
+      "at": 1797927753219
+    },
+    {
+      "phase": "baseline_idle",
+      "at": 1797927753853
+    },
+    {
+      "phase": "playback_lifecycle",
+      "at": 1797927756809
+    },
+    {
+      "phase": "track_ended_auto_advance",
+      "at": 1797927759647
+    },
+    {
+      "phase": "error_corrupt_file",
+      "at": 1797927763071
+    },
+    {
+      "phase": "playback_recovery",
+      "at": 1797927763381
+    },
+    {
+      "phase": "continuous_ipc_playback",
+      "at": 1797927763629
+    },
+    {
+      "phase": "stress_concurrent_reads",
+      "at": 1797927764749
+    },
+    {
+      "phase": "stress_concurrent_controls",
+      "at": 1797927764972
+    },
+    {
+      "phase": "stress_mixed",
+      "at": 1797927765264
+    },
+    {
+      "phase": "stress_error_paths",
+      "at": 1797927765664
+    },
+    {
+      "phase": "stress_mass_queries",
+      "at": 1797927765924
+    },
+    {
+      "phase": "stress_slow_set_queue",
+      "at": 1797927766524
+    },
+    {
+      "phase": "stress_interaction",
+      "at": 1797927766879
+    },
+    {
+      "phase": "before_close",
+      "at": 1797927768031
+    }
+  ],
+  "screenshots": [
+    "docs\\p13_validation\\raw\\screenshots\\01_startup_production_shell.png",
+    "docs\\p13_validation\\raw\\screenshots\\02_phase_baseline_idle.png",
+    "docs\\p13_validation\\raw\\screenshots\\03_phase_playback_lifecycle.png",
+    "docs\\p13_validation\\raw\\screenshots\\04_phase_track_ended_auto_advance.png",
+    "docs\\p13_validation\\raw\\screenshots\\05_phase_error_corrupt_file.png",
+    "docs\\p13_validation\\raw\\screenshots\\06_phase_stress_concurrent_reads.png",
+    "docs\\p13_validation\\raw\\screenshots\\07_phase_stress_mass_queries.png",
+    "docs\\p13_validation\\raw\\screenshots\\08_phase_stress_slow_set_queue.png",
+    "docs\\p13_validation\\raw\\screenshots\\09_phase_stress_interaction.png",
+    "docs\\p13_validation\\raw\\screenshots\\xx_interaction_probe.png",
+    "docs\\p13_validation\\raw\\screenshots\\99_before_close_playing.png"
+  ],
+  "interaction": {
+    "dispatched": true,
+    "clicks": 10,
+    "finishResult": "ok",
+    "error": null
+  },
+  "resultsSaved": true,
+  "close": {
+    "closeTriggeredAt": 1797927768633,
+    "closeTriggeredAtIso": "2026-12-22T08:22:48.633Z",
+    "exitDetectedAt": 1797927772882,
+    "exitDetectedAtIso": "2026-12-22T08:22:52.882Z",
+    "exitDurationMs": 4249,
+    "exited": true,
+    "fallbackUsed": true,
+    "lyrionProcessCountBeforeClose": 1
+  },
+  "error": null,
+  "finishedAt": "2026-12-22T08:22:52.883Z"
+}

@@ -1,0 +1,26 @@
+﻿OS: Microsoft Windows 11 专业版 10.0.26300 build 26300 (64 位)
+Computer: MECHREVO Jiaolong Series GM5NG0O | RAM: 15.9 GB
+CPU: AMD Ryzen 5 4600H with Radeon Graphics          | Cores: 6 Logical: 12
+WebView2 Runtime: 159.0.4402.72
+Node: v26.13.1 | npm: 11.20.0
+Rust: rustc 1.94.0 (4a4ef493e 2026-03-02) | Cargo: cargo 1.94.0 (85eff7c80 2026-01-15)
+Audio devices:
+
+Name                          Status
+----                          ------
+NVIDIA High Definition Audio  OK    
+Realtek High Definition Audio OK    
+
+
+
+GPU:
+
+Name                               DriverVersion
+----                               -------------
+NVIDIA GeForce RTX 3060 Laptop GPU 32.0.16.2124
+
+Default output endpoint used by engine (snapshot.outputDevice): 耳机 (EDIFIER MT6 Pro)
+Endpoint id: wasapi:{0.0.0.00000000}.{2e437182-8987-4b46-9db4-aedb8794e007}
+Endpoint shared-mode device format (PKEY_AudioEngine_DeviceFormat): WAVE_FORMAT_EXTENSIBLE (0xFFFE), 2 channels, 44100 Hz, 16-bit
+WAV fixtures format: PCM 16-bit stereo 44100 Hz
+

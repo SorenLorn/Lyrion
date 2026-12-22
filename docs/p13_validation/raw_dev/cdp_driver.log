@@ -1,0 +1,43 @@
+[2026-12-22T08:22:13.688Z] targets: page:http://localhost:5173/
+[2026-12-22T08:22:13.690Z] connected target: page http://localhost:5173/ title=about:blank
+[2026-12-22T08:22:29.440Z] screenshot saved: docs\p13_validation\raw\screenshots\01_startup_production_shell.png
+[2026-12-22T08:22:29.440Z] startup page captured: {"ready":"interactive","href":"http://localhost:5173/","title":"Lyrion","text":"","hasTauriInternals":true}
+[2026-12-22T08:22:29.441Z] navigating to http://localhost:5173/scripts/p13_validation/web/p13.html
+[2026-12-22T08:22:33.219Z] phase -> boot (controlState=starting)
+[2026-12-22T08:22:33.220Z] status: phase=boot controlState=starting done=false clicks=0
+[2026-12-22T08:22:33.853Z] phase -> baseline_idle (controlState=starting)
+[2026-12-22T08:22:33.918Z] screenshot saved: docs\p13_validation\raw\screenshots\02_phase_baseline_idle.png
+[2026-12-22T08:22:36.312Z] status: phase=baseline_idle controlState=starting done=false clicks=0
+[2026-12-22T08:22:36.809Z] phase -> playback_lifecycle (controlState=starting)
+[2026-12-22T08:22:36.860Z] screenshot saved: docs\p13_validation\raw\screenshots\03_phase_playback_lifecycle.png
+[2026-12-22T08:22:39.399Z] status: phase=playback_lifecycle controlState=starting done=false clicks=0
+[2026-12-22T08:22:39.647Z] phase -> track_ended_auto_advance (controlState=starting)
+[2026-12-22T08:22:39.720Z] screenshot saved: docs\p13_validation\raw\screenshots\04_phase_track_ended_auto_advance.png
+[2026-12-22T08:22:42.433Z] status: phase=track_ended_auto_advance controlState=starting done=false clicks=0
+[2026-12-22T08:22:43.071Z] phase -> error_corrupt_file (controlState=starting)
+[2026-12-22T08:22:43.131Z] screenshot saved: docs\p13_validation\raw\screenshots\05_phase_error_corrupt_file.png
+[2026-12-22T08:22:43.381Z] phase -> playback_recovery (controlState=starting)
+[2026-12-22T08:22:43.629Z] phase -> continuous_ipc_playback (controlState=starting)
+[2026-12-22T08:22:44.749Z] phase -> stress_concurrent_reads (controlState=starting)
+[2026-12-22T08:22:44.828Z] screenshot saved: docs\p13_validation\raw\screenshots\06_phase_stress_concurrent_reads.png
+[2026-12-22T08:22:44.972Z] phase -> stress_concurrent_controls (controlState=starting)
+[2026-12-22T08:22:45.264Z] phase -> stress_mixed (controlState=starting)
+[2026-12-22T08:22:45.534Z] status: phase=stress_mixed controlState=starting done=false clicks=0
+[2026-12-22T08:22:45.664Z] phase -> stress_error_paths (controlState=starting)
+[2026-12-22T08:22:45.924Z] phase -> stress_mass_queries (controlState=starting)
+[2026-12-22T08:22:45.985Z] screenshot saved: docs\p13_validation\raw\screenshots\07_phase_stress_mass_queries.png
+[2026-12-22T08:22:46.524Z] phase -> stress_slow_set_queue (controlState=starting)
+[2026-12-22T08:22:46.581Z] screenshot saved: docs\p13_validation\raw\screenshots\08_phase_stress_slow_set_queue.png
+[2026-12-22T08:22:46.879Z] phase -> stress_interaction (controlState=starting)
+[2026-12-22T08:22:46.928Z] screenshot saved: docs\p13_validation\raw\screenshots\09_phase_stress_interaction.png
+[2026-12-22T08:22:47.065Z] interaction button rect: {"x":139.3125,"y":70,"w":250.625,"h":40}
+[2026-12-22T08:22:47.898Z] screenshot saved: docs\p13_validation\raw\screenshots\xx_interaction_probe.png
+[2026-12-22T08:22:47.905Z] dispatched 10 real CDP mouse clicks; finishInteraction=ok
+[2026-12-22T08:22:48.031Z] phase -> before_close (controlState=interaction_done)
+[2026-12-22T08:22:48.279Z] controlState=await_close; collecting results and closing window
+[2026-12-22T08:22:48.306Z] page_results.json saved (196824 chars)
+[2026-12-22T08:22:48.357Z] screenshot saved: docs\p13_validation\raw\screenshots\99_before_close_playing.png
+[2026-12-22T08:22:48.632Z] lyrion.exe present before close: 1
+[2026-12-22T08:22:51.885Z] JS window close did not exit within 3s; invoking CloseMainWindow fallback
+[2026-12-22T08:22:52.882Z] close result: {"closeTriggeredAt":1797927768633,"closeTriggeredAtIso":"2026-12-22T08:22:48.633Z","exitDetectedAt":1797927772882,"exitDetectedAtIso":"2026-12-22T08:22:52.882Z","exitDurationMs":4249,"exited":true,"fallbackUsed":true,"lyrionProcessCountBeforeClose":1}
+[2026-12-22T08:22:52.883Z] driver finished; error=null

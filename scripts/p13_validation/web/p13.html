@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Lyrion P1-3 Desktop Validation</title>
+    <style>
+      body {
+        font-family: Consolas, "Courier New", monospace;
+        margin: 14px;
+        background: #101114;
+        color: #e6e6e6;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 8px 0;
+      }
+      #p13-probe {
+        display: inline-block;
+        margin: 6px 0 10px 0;
+        padding: 10px 18px;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      #p13-status {
+        font-size: 13px;
+        padding: 6px 8px;
+        background: #1c2030;
+        border: 1px solid #333a55;
+        border-radius: 4px;
+        opacity: 0.85;
+      }
+      #p13-summary {
+        font-size: 12px;
+        white-space: pre-wrap;
+        background: #0b0c0e;
+        border: 1px solid #222;
+        padding: 8px;
+        max-height: 540px;
+        overflow: auto;
+      }
+      #p13-tap {
+        font-size: 12px;
+        color: #9aa4b2;
+        margin: 4px 0 8px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="p13-app">
+      <h1>Lyrion P1-3 Real Tauri Desktop Validation</h1>
+      <button id="p13-probe" type="button">Interaction Probe (real CDP input)</button>
+      <div id="p13-tap">clicks: <span id="p13-click-count">0</span></div>
+      <div id="p13-status">boot</div>
+      <pre id="p13-summary">waiting for suite...</pre>
+    </main>
+    <script type="module" src="./p13-smoke.ts"></script>
+  </body>
+</html>

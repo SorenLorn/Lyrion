@@ -1,0 +1,6 @@
+        Info `tauri-build` dependency has workspace inheritance enabled. The features array won't be automatically rewritten. Expected features: []
+        Info `tauri` dependency has workspace inheritance enabled. The features array won't be automatically rewritten. Expected features: []
+     Running BeforeDevCommand (`npm run dev`)
+     Running DevCommand (`cargo  run --no-default-features --color always --`)
+[1m[92m   Compiling[0m lyrion v0.1.0 (G:\Github-Warehouse\Lyrion\src-tauri)
+[1m[96m    Building[0m [=======================> ] 504/507: lyrion(…[1m[96m    Building[0m [=======================> ] 505/507: lyrion  

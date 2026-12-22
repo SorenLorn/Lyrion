@@ -1,0 +1,230 @@
+﻿target: http://localhost:5173/ Lyrion
+DOM: {
+  "href": "http://localhost:5173/",
+  "title": "Lyrion",
+  "ready": "interactive",
+  "bodyText": "",
+  "bodyHtml": "\n    <div id=\"root\"></div>\n    <script type=\"module\" src=\"/src/main.tsx\"></script>\n  \n\n",
+  "scripts": [
+    {
+      "type": "module",
+      "src": "",
+      "inline": true,
+      "len": 161
+    },
+    {
+      "type": "module",
+      "src": "http://localhost:5173/@vite/client",
+      "inline": false,
+      "len": 0
+    },
+    {
+      "type": "module",
+      "src": "http://localhost:5173/src/main.tsx",
+      "inline": false,
+      "len": 0
+    }
+  ]
+}
+CONSOLE/EXCEPTIONS: [
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "debug",
+      "args": [
+        {
+          "type": "string",
+          "value": "[vite] connecting..."
+        }
+      ],
+      "executionContextId": 2,
+      "timestamp": 1797927903035.651,
+      "stackTrace": {
+        "callFrames": [
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 933,
+            "columnNumber": 8
+          }
+        ]
+      }
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "debug",
+      "args": [
+        {
+          "type": "string",
+          "value": "[vite] connected."
+        }
+      ],
+      "executionContextId": 2,
+      "timestamp": 1797927903097.761,
+      "stackTrace": {
+        "callFrames": [
+          {
+            "functionName": "handleMessage",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 1042,
+            "columnNumber": 11
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 664,
+            "columnNumber": 41
+          },
+          {
+            "functionName": "dequeue",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 686,
+            "columnNumber": 7
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 678,
+            "columnNumber": 8
+          },
+          {
+            "functionName": "enqueue",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 672,
+            "columnNumber": 9
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 664,
+            "columnNumber": 27
+          },
+          {
+            "functionName": "onMessage",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 105,
+            "columnNumber": 5
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 223,
+            "columnNumber": 4
+          }
+        ]
+      }
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "debug",
+      "args": [
+        {
+          "type": "string",
+          "value": "[vite] connecting..."
+        }
+      ],
+      "executionContextId": 3,
+      "timestamp": 1797927903313.247,
+      "stackTrace": {
+        "callFrames": [
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 933,
+            "columnNumber": 8
+          }
+        ]
+      }
+    }
+  },
+  {
+    "method": "Runtime.consoleAPICalled",
+    "params": {
+      "type": "debug",
+      "args": [
+        {
+          "type": "string",
+          "value": "[vite] connected."
+        }
+      ],
+      "executionContextId": 3,
+      "timestamp": 1797927903852.793,
+      "stackTrace": {
+        "callFrames": [
+          {
+            "functionName": "handleMessage",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 1042,
+            "columnNumber": 11
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 664,
+            "columnNumber": 41
+          },
+          {
+            "functionName": "dequeue",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 686,
+            "columnNumber": 7
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 678,
+            "columnNumber": 8
+          },
+          {
+            "functionName": "enqueue",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 672,
+            "columnNumber": 9
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 664,
+            "columnNumber": 27
+          },
+          {
+            "functionName": "onMessage",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 105,
+            "columnNumber": 5
+          },
+          {
+            "functionName": "",
+            "scriptId": "17",
+            "url": "http://localhost:5173/@vite/client",
+            "lineNumber": 223,
+            "columnNumber": 4
+          }
+        ]
+      }
+    }
+  }
+]
+CLOSE_INVOKE_RESULT: {"result":{"type":"string","value":"err:\"window.close not allowed. Permissions associated with this command: core:window:allow-close\""}}
+CLOSE_TIMING: {"before":1,"exited":false,"durationMs":null}

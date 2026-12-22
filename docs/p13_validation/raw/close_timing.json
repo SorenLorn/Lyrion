@@ -1,0 +1,12 @@
+{
+  "method": "WM_CLOSE via Process.CloseMainWindow (user window close path)",
+  "closeTriggeredAt": 1797928165377,
+  "wmCloseSentLogIso": "2026-12-22T08:29:26.471Z",
+  "wmCloseSentAtApprox": 1797928166471,
+  "exitDetectedAt": 1797928166880,
+  "totalFromTriggerMs": 1503,
+  "helperSpawnOverheadMs": 1094,
+  "exitAfterWmCloseSentMs": 409,
+  "exited": true,
+  "lyrionProcessCountBeforeClose": 1
+}

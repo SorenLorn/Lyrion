@@ -58,6 +58,33 @@ export interface PageQuery {
   limit?: number;
 }
 
+export type TrackAvailabilityFilter = TrackAvailability | "all";
+export type TrackSort = "title" | "artist" | "album" | "added" | "year" | "duration";
+export type AlbumSort = "title" | "artist" | "year" | "added";
+export type ArtistSort = "name" | "added";
+
+export interface TrackQuery extends PageQuery {
+  q?: string;
+  albumId?: Id;
+  artistId?: Id;
+  playlistId?: Id;
+  providerId?: Id;
+  availability?: TrackAvailabilityFilter;
+  sort?: TrackSort;
+}
+
+export interface AlbumQuery extends PageQuery {
+  q?: string;
+  providerId?: Id;
+  sort?: AlbumSort;
+}
+
+export interface ArtistQuery extends PageQuery {
+  q?: string;
+  providerId?: Id;
+  sort?: ArtistSort;
+}
+
 export type TrackAvailability = "playable" | "unsupported" | "missing" | "unavailable";
 
 export interface TrackSummary {
@@ -136,6 +163,39 @@ export interface PlaylistTrackItem {
 
 export interface PlaylistDetail extends PlaylistSummary {
   entriesPreview?: PlaylistTrackItem[];
+}
+
+export interface HistoryTrackSnapshot {
+  title: string;
+  artistDisplay: string | null;
+  albumTitle: string | null;
+}
+
+export type HistoryContextKind =
+  | "queue"
+  | "album"
+  | "artist"
+  | "playlist"
+  | "search"
+  | "provider"
+  | "single";
+
+export interface HistoryContext {
+  kind: HistoryContextKind;
+  id: Id | null;
+}
+
+export interface HistoryEntry {
+  id: string;
+  trackId: Id | null;
+  trackSnapshot: HistoryTrackSnapshot | null;
+  providerId: Id | null;
+  startedAt: number;
+  endedAt: number | null;
+  playedMs: number;
+  completed: boolean;
+  skipped: boolean;
+  context: HistoryContext | null;
 }
 
 export type ProviderKind = "local" | "navidrome";

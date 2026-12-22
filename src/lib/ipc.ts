@@ -9,10 +9,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AlbumDetail,
+  AlbumQuery,
+  AlbumSummary,
   ApiError,
+  ArtistDetail,
+  ArtistQuery,
+  ArtistSummary,
   BootstrapData,
   DiagnosticsData,
+  HistoryEntry,
+  Id,
   LibraryRoot,
+  Page,
+  PageQuery,
   PlaybackStateSnapshot,
   PlayerDeviceEvent,
   PlayerErrorEvent,
@@ -20,11 +30,17 @@ import type {
   PlayerStateView,
   PlayerTrackEnded,
   PlayerUnderrunEvent,
+  PlaylistDetail,
+  PlaylistSummary,
+  PlaylistTrackItem,
   ProviderInfo,
   QueueContext,
   QueueSnapshot,
   RepeatMode,
   SettingValues,
+  TrackDetail,
+  TrackQuery,
+  TrackSummary,
 } from "./types";
 
 export const IPC_CONTRACT_VERSION = 1;
@@ -55,6 +71,30 @@ export interface IpcBridge {
   diagnosticsGet(): Promise<DiagnosticsData>;
   settingsGet(): Promise<SettingValues>;
   libraryListRoots(): Promise<LibraryRoot[]>;
+  libraryListTracks(query: TrackQuery): Promise<Page<TrackSummary>>;
+  libraryGetTrack(id: Id): Promise<TrackDetail>;
+  libraryListAlbums(query: AlbumQuery): Promise<Page<AlbumSummary>>;
+  libraryGetAlbum(id: Id): Promise<AlbumDetail>;
+  libraryListArtists(query: ArtistQuery): Promise<Page<ArtistSummary>>;
+  libraryGetArtist(id: Id): Promise<ArtistDetail>;
+  libraryGetAlbumTracks(
+    albumId: Id,
+    offset?: number,
+    limit?: number,
+  ): Promise<Page<TrackSummary>>;
+  libraryGetArtistTracks(
+    artistId: Id,
+    offset?: number,
+    limit?: number,
+  ): Promise<Page<TrackSummary>>;
+  libraryListPlaylists(): Promise<PlaylistSummary[]>;
+  libraryGetPlaylist(id: Id): Promise<PlaylistDetail>;
+  libraryGetPlaylistTracks(
+    playlistId: Id,
+    offset?: number,
+    limit?: number,
+  ): Promise<Page<PlaylistTrackItem>>;
+  libraryGetHistory(query?: PageQuery): Promise<Page<HistoryEntry>>;
   providersList(): Promise<ProviderInfo[]>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
@@ -94,6 +134,34 @@ function realBridge(): IpcBridge {
     diagnosticsGet: () => invoke<DiagnosticsData>("diagnostics_get"),
     settingsGet: () => invoke<SettingValues>("settings_get"),
     libraryListRoots: () => invoke<LibraryRoot[]>("library_list_roots"),
+    libraryListTracks: (query) => invoke<Page<TrackSummary>>("library_list_tracks", { query }),
+    libraryGetTrack: (id) => invoke<TrackDetail>("library_get_track", { id }),
+    libraryListAlbums: (query) => invoke<Page<AlbumSummary>>("library_list_albums", { query }),
+    libraryGetAlbum: (id) => invoke<AlbumDetail>("library_get_album", { id }),
+    libraryListArtists: (query) => invoke<Page<ArtistSummary>>("library_list_artists", { query }),
+    libraryGetArtist: (id) => invoke<ArtistDetail>("library_get_artist", { id }),
+    libraryGetAlbumTracks: (albumId, offset, limit) =>
+      invoke<Page<TrackSummary>>("library_get_album_tracks", {
+        albumId,
+        offset: offset ?? null,
+        limit: limit ?? null,
+      }),
+    libraryGetArtistTracks: (artistId, offset, limit) =>
+      invoke<Page<TrackSummary>>("library_get_artist_tracks", {
+        artistId,
+        offset: offset ?? null,
+        limit: limit ?? null,
+      }),
+    libraryListPlaylists: () => invoke<PlaylistSummary[]>("library_list_playlists"),
+    libraryGetPlaylist: (id) => invoke<PlaylistDetail>("library_get_playlist", { id }),
+    libraryGetPlaylistTracks: (playlistId, offset, limit) =>
+      invoke<Page<PlaylistTrackItem>>("library_get_playlist_tracks", {
+        playlistId,
+        offset: offset ?? null,
+        limit: limit ?? null,
+      }),
+    libraryGetHistory: (query) =>
+      invoke<Page<HistoryEntry>>("library_get_history", { query: query ?? null }),
     providersList: () => invoke<ProviderInfo[]>("providers_list"),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
     playerGetQueue: () => invoke<QueueSnapshot>("player_get_queue"),
@@ -186,6 +254,21 @@ export const ipc: IpcBridge = {
   diagnosticsGet: () => currentBridge().diagnosticsGet(),
   settingsGet: () => currentBridge().settingsGet(),
   libraryListRoots: () => currentBridge().libraryListRoots(),
+  libraryListTracks: (query) => currentBridge().libraryListTracks(query),
+  libraryGetTrack: (id) => currentBridge().libraryGetTrack(id),
+  libraryListAlbums: (query) => currentBridge().libraryListAlbums(query),
+  libraryGetAlbum: (id) => currentBridge().libraryGetAlbum(id),
+  libraryListArtists: (query) => currentBridge().libraryListArtists(query),
+  libraryGetArtist: (id) => currentBridge().libraryGetArtist(id),
+  libraryGetAlbumTracks: (albumId, offset, limit) =>
+    currentBridge().libraryGetAlbumTracks(albumId, offset, limit),
+  libraryGetArtistTracks: (artistId, offset, limit) =>
+    currentBridge().libraryGetArtistTracks(artistId, offset, limit),
+  libraryListPlaylists: () => currentBridge().libraryListPlaylists(),
+  libraryGetPlaylist: (id) => currentBridge().libraryGetPlaylist(id),
+  libraryGetPlaylistTracks: (playlistId, offset, limit) =>
+    currentBridge().libraryGetPlaylistTracks(playlistId, offset, limit),
+  libraryGetHistory: (query) => currentBridge().libraryGetHistory(query),
   providersList: () => currentBridge().providersList(),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),

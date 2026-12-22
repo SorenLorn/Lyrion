@@ -34,7 +34,10 @@ fn provider_from_row(row: &Row<'_>) -> rusqlite::Result<lyrion_core::ProviderRec
 const PROVIDER_COLUMNS: &str =
     "id, kind, display_name, base_url, username, secret_ref, enabled, config_json, removed_at, created_at, updated_at";
 
-fn load_artists(conn: &rusqlite::Connection, track_id: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn load_artists(
+    conn: &rusqlite::Connection,
+    track_id: &str,
+) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT ar.name FROM track_artists ta
          JOIN artists ar ON ar.id = ta.artist_id
@@ -45,7 +48,7 @@ fn load_artists(conn: &rusqlite::Connection, track_id: &str) -> rusqlite::Result
     rows.collect()
 }
 
-fn parse_availability(raw: &str) -> TrackAvailability {
+pub(crate) fn parse_availability(raw: &str) -> TrackAvailability {
     TrackAvailability::parse(raw).unwrap_or(TrackAvailability::Unsupported)
 }
 

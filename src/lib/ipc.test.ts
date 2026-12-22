@@ -118,6 +118,33 @@ describe("ipc boundary", () => {
     expect(seen).toHaveLength(6);
   });
 
+  it("routes library read queries through the bridge", async () => {
+    const mock = makeMockIpc();
+    setIpcBridge(mock);
+    const tracks = await ipc.libraryListTracks({ q: "song", sort: "title", limit: 20 });
+    expect(tracks.items).toEqual([]);
+    expect(tracks.hasMore).toBe(false);
+    await expect(ipc.libraryGetTrack("missing")).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect((await ipc.libraryListAlbums({})).items).toEqual([]);
+    expect((await ipc.libraryListArtists({})).items).toEqual([]);
+    expect((await ipc.libraryGetAlbumTracks("a1", 0, 10)).items).toEqual([]);
+    expect((await ipc.libraryGetArtistTracks("ar1")).items).toEqual([]);
+    expect(await ipc.libraryListPlaylists()).toEqual([]);
+    expect((await ipc.libraryGetPlaylistTracks("p1")).items).toEqual([]);
+    expect((await ipc.libraryGetHistory({ limit: 10 })).items).toEqual([]);
+    expect(mock.calls).toEqual([
+      "library_list_tracks",
+      "library_get_track",
+      "library_list_albums",
+      "library_list_artists",
+      "library_get_album_tracks",
+      "library_get_artist_tracks",
+      "library_list_playlists",
+      "library_get_playlist_tracks",
+      "library_get_history",
+    ]);
+  });
+
   it("discards events from an older epoch or revision", () => {
     expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 1, revision: 99 })).toBe(true);
     expect(isStalePlaybackEvent({ epoch: 2, revision: 10 }, { epoch: 2, revision: 9 })).toBe(true);

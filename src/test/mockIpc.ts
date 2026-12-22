@@ -3,6 +3,7 @@ import type {
   BootstrapData,
   DiagnosticsData,
   LibraryRoot,
+  Page,
   PlaybackStateSnapshot,
   PlayerStateView,
   ProviderInfo,
@@ -10,6 +11,10 @@ import type {
   RepeatMode,
   SettingValues,
 } from "../lib/types";
+
+function emptyPage<T>(): Page<T> {
+  return { items: [], offset: 0, limit: 50, hasMore: false, total: 0 };
+}
 
 export function makeBootstrapData(overrides: Partial<BootstrapData> = {}): BootstrapData {
   return {
@@ -82,7 +87,9 @@ export interface MockIpcState {
   queue?: QueueSnapshot;
 }
 
-function makeIdleSnapshot(): PlaybackStateSnapshot {
+export function makePlaybackSnapshot(
+  overrides: Partial<PlaybackStateSnapshot> = {},
+): PlaybackStateSnapshot {
   return {
     status: "idle",
     buffering: false,
@@ -98,12 +105,30 @@ function makeIdleSnapshot(): PlaybackStateSnapshot {
     muted: false,
     outputDevice: null,
     error: null,
+    ...overrides,
   };
+}
+
+export function makeQueueSnapshot(overrides: Partial<QueueSnapshot> = {}): QueueSnapshot {
+  return {
+    revision: 0,
+    currentIndex: null,
+    items: [],
+    context: null,
+    repeat: "off",
+    shuffle: false,
+    ...overrides,
+  };
+}
+
+function makeIdleSnapshot(): PlaybackStateSnapshot {
+  return makePlaybackSnapshot();
 }
 
 export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & {
   calls: string[];
   emitPlayerEvent(event: keyof PlayerEventHandlers, payload: unknown): void;
+  subscriberCount(): number;
 } {
   const state: MockIpcState = {
     bootstrap: overrides.bootstrap ?? makeBootstrapData(),
@@ -148,6 +173,54 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     libraryListRoots: () => {
       calls.push("library_list_roots");
       return Promise.resolve(state.roots);
+    },
+    libraryListTracks: () => {
+      calls.push("library_list_tracks");
+      return Promise.resolve(emptyPage());
+    },
+    libraryGetTrack: () => {
+      calls.push("library_get_track");
+      return Promise.reject({ code: "NOT_FOUND", message: "Track not found", retryable: false });
+    },
+    libraryListAlbums: () => {
+      calls.push("library_list_albums");
+      return Promise.resolve(emptyPage());
+    },
+    libraryGetAlbum: () => {
+      calls.push("library_get_album");
+      return Promise.reject({ code: "NOT_FOUND", message: "Album not found", retryable: false });
+    },
+    libraryListArtists: () => {
+      calls.push("library_list_artists");
+      return Promise.resolve(emptyPage());
+    },
+    libraryGetArtist: () => {
+      calls.push("library_get_artist");
+      return Promise.reject({ code: "NOT_FOUND", message: "Artist not found", retryable: false });
+    },
+    libraryGetAlbumTracks: () => {
+      calls.push("library_get_album_tracks");
+      return Promise.resolve(emptyPage());
+    },
+    libraryGetArtistTracks: () => {
+      calls.push("library_get_artist_tracks");
+      return Promise.resolve(emptyPage());
+    },
+    libraryListPlaylists: () => {
+      calls.push("library_list_playlists");
+      return Promise.resolve([]);
+    },
+    libraryGetPlaylist: () => {
+      calls.push("library_get_playlist");
+      return Promise.reject({ code: "NOT_FOUND", message: "Playlist not found", retryable: false });
+    },
+    libraryGetPlaylistTracks: () => {
+      calls.push("library_get_playlist_tracks");
+      return Promise.resolve(emptyPage());
+    },
+    libraryGetHistory: () => {
+      calls.push("library_get_history");
+      return Promise.resolve(emptyPage());
     },
     providersList: () => {
       calls.push("providers_list");
@@ -257,5 +330,6 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
         handler?.(payload);
       }
     },
+    subscriberCount: () => subscribers.size,
   };
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactElement } from "react";
 import { ipc, normalizeApiError } from "../lib/ipc";
 import type { ApiError, BootstrapData } from "../lib/types";
+import { playerStore, usePlayerStore } from "../stores/playerStore";
 
 type Phase =
   | { kind: "loading" }
@@ -9,10 +10,12 @@ type Phase =
 
 /**
  * M1 shell: proves the Tauri host, SQLite startup path and minimum IPC work.
- * Full routes, player UI, lyrics, scanning UI and Navidrome are later milestones.
+ * M2-D Phase 1 adds the player store subscription; full routes and player UI
+ * are later phases.
  */
 export function App(): ReactElement {
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+  const player = usePlayerStore();
 
   useEffect(() => {
     let cancelled = false;
@@ -27,6 +30,11 @@ export function App(): ReactElement {
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    const stop = playerStore.start();
+    return stop;
   }, []);
 
   return (
@@ -52,7 +60,9 @@ export function App(): ReactElement {
             <li data-testid="root-count">曲库根：{phase.data.librarySummary.rootCount}</li>
             <li data-testid="track-count">可播放曲目：{phase.data.librarySummary.trackCount}</li>
             <li data-testid="provider-count">Provider：{phase.data.providers.length}</li>
-            <li>播放状态：{phase.data.player.status}</li>
+            <li data-testid="playback-status">
+              播放状态：{player.status === "ready" ? player.playback.status : phase.data.player.status}
+            </li>
           </ul>
           <p className="m1-note">
             播放器、音频引擎、歌词、Navidrome 与插件系统尚未实现；扫描与曲库功能将在后续 M1 任务中接入。

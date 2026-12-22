@@ -6,6 +6,7 @@
 pub mod db;
 pub mod error;
 pub mod migration;
+mod repo_library;
 mod repo_provider;
 mod repo_scan;
 #[cfg(test)]

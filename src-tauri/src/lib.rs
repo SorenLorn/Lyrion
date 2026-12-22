@@ -12,10 +12,12 @@ mod player;
 
 use lyrion_audio::{list_output_devices as list_audio_output_devices, EngineOptions};
 use lyrion_core::{
-    ApiError, ApiErrorCode, ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData,
-    DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary, OutputDevice,
-    PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
-    ScanInfo, ScanStatus, SettingValues, API_VERSION,
+    AlbumDetail, AlbumQuery, AlbumSummary, ApiError, ApiErrorCode, ApiResult, AppInfo,
+    ArtistDetail, ArtistQuery, ArtistSummary, BootstrapData, DiagnosticsAudio, DiagnosticsData,
+    DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, HistoryEntry, LibraryRoot, LibrarySummary,
+    OutputDevice, Page, PageQuery, PlaybackStateSnapshot, PlayerStateView, PlaylistDetail,
+    PlaylistSummary, PlaylistTrackItem, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
+    ScanInfo, ScanStatus, SettingValues, TrackDetail, TrackQuery, TrackSummary, API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
@@ -220,6 +222,130 @@ async fn settings_get(state: State<'_, AppState>) -> ApiResult<SettingValues> {
 async fn library_list_roots(state: State<'_, AppState>) -> ApiResult<Vec<LibraryRoot>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || db.list_roots()).await
+}
+
+#[tauri::command]
+async fn library_list_tracks(
+    state: State<'_, AppState>,
+    query: TrackQuery,
+) -> ApiResult<Page<TrackSummary>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_tracks(&query)).await
+}
+
+#[tauri::command]
+async fn library_get_track(state: State<'_, AppState>, id: String) -> ApiResult<TrackDetail> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_track(&id)).await
+}
+
+#[tauri::command]
+async fn library_list_albums(
+    state: State<'_, AppState>,
+    query: AlbumQuery,
+) -> ApiResult<Page<AlbumSummary>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_albums(&query)).await
+}
+
+#[tauri::command]
+async fn library_get_album(state: State<'_, AppState>, id: String) -> ApiResult<AlbumDetail> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_album(&id)).await
+}
+
+#[tauri::command]
+async fn library_list_artists(
+    state: State<'_, AppState>,
+    query: ArtistQuery,
+) -> ApiResult<Page<ArtistSummary>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_artists(&query)).await
+}
+
+#[tauri::command]
+async fn library_get_artist(state: State<'_, AppState>, id: String) -> ApiResult<ArtistDetail> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_artist(&id)).await
+}
+
+#[tauri::command]
+async fn library_get_album_tracks(
+    state: State<'_, AppState>,
+    album_id: String,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> ApiResult<Page<TrackSummary>> {
+    if album_id.trim().is_empty() {
+        return Err(ApiError::validation("albumId must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    let page = PageQuery { offset, limit };
+    run_blocking(move || db.list_album_tracks(&album_id, &page)).await
+}
+
+#[tauri::command]
+async fn library_get_artist_tracks(
+    state: State<'_, AppState>,
+    artist_id: String,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> ApiResult<Page<TrackSummary>> {
+    if artist_id.trim().is_empty() {
+        return Err(ApiError::validation("artistId must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    let page = PageQuery { offset, limit };
+    run_blocking(move || db.list_artist_tracks(&artist_id, &page)).await
+}
+
+#[tauri::command]
+async fn library_list_playlists(state: State<'_, AppState>) -> ApiResult<Vec<PlaylistSummary>> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.list_playlists()).await
+}
+
+#[tauri::command]
+async fn library_get_playlist(state: State<'_, AppState>, id: String) -> ApiResult<PlaylistDetail> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    run_blocking(move || db.get_playlist(&id)).await
+}
+
+#[tauri::command]
+async fn library_get_playlist_tracks(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> ApiResult<Page<PlaylistTrackItem>> {
+    if playlist_id.trim().is_empty() {
+        return Err(ApiError::validation("playlistId must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    let page = PageQuery { offset, limit };
+    run_blocking(move || db.list_playlist_tracks(&playlist_id, &page)).await
+}
+
+#[tauri::command]
+async fn library_get_history(
+    state: State<'_, AppState>,
+    query: Option<PageQuery>,
+) -> ApiResult<Page<HistoryEntry>> {
+    let db = Arc::clone(&state.db);
+    let page = query.unwrap_or_default();
+    run_blocking(move || db.list_history(&page)).await
 }
 
 #[tauri::command]
@@ -495,6 +621,18 @@ pub fn run() {
             app_bootstrap,
             settings_get,
             library_list_roots,
+            library_list_tracks,
+            library_get_track,
+            library_list_albums,
+            library_get_album,
+            library_list_artists,
+            library_get_artist,
+            library_get_album_tracks,
+            library_get_artist_tracks,
+            library_list_playlists,
+            library_get_playlist,
+            library_get_playlist_tracks,
+            library_get_history,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -765,7 +903,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 21, "expected 21 Tauri commands");
+        assert_eq!(bodies.len(), 33, "expected 33 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.library_counts(",
@@ -773,6 +911,18 @@ mod tests {
             "db.list_provider_infos(",
             "db.latest_scan_task(",
             "db.list_roots(",
+            "db.list_tracks(",
+            "db.get_track(",
+            "db.list_albums(",
+            "db.get_album(",
+            "db.list_artists(",
+            "db.get_artist(",
+            "db.list_album_tracks(",
+            "db.list_artist_tracks(",
+            "db.list_playlists(",
+            "db.get_playlist(",
+            "db.list_playlist_tracks(",
+            "db.list_history(",
             "db.schema_version(",
             "handle.get_state(",
             "handle.get_queue(",

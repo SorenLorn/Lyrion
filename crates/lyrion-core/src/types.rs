@@ -352,6 +352,21 @@ pub enum HistoryContextKind {
     Single,
 }
 
+impl HistoryContextKind {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "queue" => Some(Self::Queue),
+            "album" => Some(Self::Album),
+            "artist" => Some(Self::Artist),
+            "playlist" => Some(Self::Playlist),
+            "search" => Some(Self::Search),
+            "provider" => Some(Self::Provider),
+            "single" => Some(Self::Single),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryContext {
@@ -372,6 +387,93 @@ pub struct HistoryEntry {
     pub completed: bool,
     pub skipped: bool,
     pub context: Option<HistoryContext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackAvailabilityFilter {
+    Playable,
+    Missing,
+    Unsupported,
+    Unavailable,
+    All,
+}
+
+impl TrackAvailabilityFilter {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "playable" => Some(Self::Playable),
+            "missing" => Some(Self::Missing),
+            "unsupported" => Some(Self::Unsupported),
+            "unavailable" => Some(Self::Unavailable),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackSort {
+    Title,
+    Artist,
+    Album,
+    Added,
+    Year,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlbumSort {
+    Title,
+    Artist,
+    Year,
+    Added,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtistSort {
+    Name,
+    Added,
+}
+
+/// `library_list_tracks` query (`TAURI_API_CONTRACT.md` §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackQuery {
+    #[serde(flatten)]
+    pub page: PageQuery,
+    pub q: Option<String>,
+    pub album_id: Option<Id>,
+    pub artist_id: Option<Id>,
+    pub playlist_id: Option<Id>,
+    pub provider_id: Option<Id>,
+    pub availability: Option<TrackAvailabilityFilter>,
+    pub sort: Option<TrackSort>,
+}
+
+/// `library_list_albums` query (`TAURI_API_CONTRACT.md` §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumQuery {
+    #[serde(flatten)]
+    pub page: PageQuery,
+    pub q: Option<String>,
+    pub provider_id: Option<Id>,
+    pub sort: Option<AlbumSort>,
+}
+
+/// `library_list_artists` query (`TAURI_API_CONTRACT.md` §4.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistQuery {
+    #[serde(flatten)]
+    pub page: PageQuery,
+    pub q: Option<String>,
+    pub provider_id: Option<Id>,
+    pub sort: Option<ArtistSort>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -973,6 +1075,46 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ThemeSetting::System).unwrap(),
             json!("system")
+        );
+    }
+
+    #[test]
+    fn library_query_dtos_use_contract_field_names() {
+        let query: TrackQuery = serde_json::from_value(json!({
+            "offset": 10,
+            "limit": 20,
+            "q": "song",
+            "albumId": "alb1",
+            "artistId": "ar1",
+            "playlistId": "p1",
+            "providerId": "local",
+            "availability": "all",
+            "sort": "duration"
+        }))
+        .unwrap();
+        assert_eq!(query.page.offset, Some(10));
+        assert_eq!(query.page.limit, Some(20));
+        assert_eq!(query.album_id.as_deref(), Some("alb1"));
+        assert_eq!(query.availability, Some(TrackAvailabilityFilter::All));
+        assert_eq!(query.sort, Some(TrackSort::Duration));
+        let value = serde_json::to_value(&query).unwrap();
+        assert_eq!(value["albumId"], json!("alb1"));
+        assert_eq!(value["availability"], json!("all"));
+        assert_eq!(value["sort"], json!("duration"));
+
+        let album: AlbumQuery =
+            serde_json::from_value(json!({"q": "x", "providerId": "local", "sort": "year"}))
+                .unwrap();
+        assert_eq!(album.provider_id.as_deref(), Some("local"));
+        assert_eq!(album.sort, Some(AlbumSort::Year));
+
+        let artist: ArtistQuery =
+            serde_json::from_value(json!({"sort": "added", "offset": 0, "limit": 5})).unwrap();
+        assert_eq!(artist.sort, Some(ArtistSort::Added));
+        assert_eq!(artist.page.limit, Some(5));
+        assert_eq!(
+            serde_json::to_value(TrackAvailabilityFilter::Playable).unwrap(),
+            json!("playable")
         );
     }
 

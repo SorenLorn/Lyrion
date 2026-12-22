@@ -1,0 +1,7 @@
+{
+  "ready": "complete",
+  "href": "http://tauri.localhost/",
+  "title": "Lyrion",
+  "text": "Lyrion\n\nM1 本地曲库基础设施 — 离线优先\n\n后端已就绪 · Lyrion 0.1.0 · 契约版本 1\n\n曲库根：1\n可播放曲目：6\nProvider：1\n播放状态：idle\n\n播放器、音频引擎、歌词、Navidrome 与插件系统尚未实现；扫描与曲库功能将在后续 M1 任务中接入。",
+  "hasTauriInternals": true
+}

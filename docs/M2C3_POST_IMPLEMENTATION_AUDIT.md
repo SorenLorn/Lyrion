@@ -41,16 +41,34 @@ src/test/mockIpc.ts
 
 ## 2. CI 状态（Run 50868834181）
 
+> **[勘误 2026-12-22]** 本节原始记录与 GitHub Actions 实际结果不符；原文保留不改，以本节末「勘误说明」为准。
+
 **核查方式**：`gh` 未登录、GitHub REST API 触发匿名限流，故通过 GitHub Actions 运行页 HTML 直接核查（HTTP 200）。页面标题确认该 Run 对应提交 `2f639cb`（`feat(m2-c3): implement playback command/event consistency fixes (phase A) · SorenLorn/Lyrion@2f639cb`）。
 
 | Job | 结果 |
 | --- | --- |
-| `Rust checks (Windows)` | **通过**（绿色 `check-circle-fill`，`completed successfully`） |
+| `Rust checks (Windows)` | **通过**（绿色 `check-circle-fill`，`completed successfully`）【已勘误：实际为 FAILURE，见下方勘误说明】 |
 | `Frontend checks` | **通过**（绿色 `check-circle-fill`，`completed successfully`，约 37s） |
 
-- **失败 job / 测试名称 / 日志**：**无**。本 Run 两个 job 均成功，无失败 job、无失败测试、无重跑记录。
-- **Flaky test**：本 Run 中**未观察到**失败或重跑。本地曾观察到 `engine::tests::load_play_pause_resume_volume_mute_stop_lifecycle` 在并行全量测试下偶发超时（单独运行与重跑均通过），该抖动**未在本次 CI Run 复现**（Rust checks 整体通过）。此为本地并行负载下的既有时间窗口抖动，建议复审时确认是否在 CI 中串行化或放宽窗口。
+- **失败 job / 测试名称 / 日志**：**无**。本 Run 两个 job 均成功，无失败 job、无失败测试、无重跑记录。【已勘误：Rust checks 实际在 `Cargo test` 步骤失败，见下方勘误说明】
+- **Flaky test**：本 Run 中**未观察到**失败或重跑。本地曾观察到 `engine::tests::load_play_pause_resume_volume_mute_stop_lifecycle` 在并行全量测试下偶发超时（单独运行与重跑均通过），该抖动**未在本次 CI Run 复现**（Rust checks 整体通过）。【已勘误：本次 Run 的 Rust checks 实际在 `Cargo test` 失败】此为本地并行负载下的既有时间窗口抖动，建议复审时确认是否在 CI 中串行化或放宽窗口。
 - **重要说明**：本地测试通过（`cargo test --workspace`、`npm test` 等）与 CI 通过是两次独立证据；本报告两者均记录，不以本地结果替代 CI 结论。
+
+### 勘误说明（2026-12-22，基于 GitHub Actions 实际记录复核）
+
+> 原始记录保留不改；以下为事后核验事实，取代上文的失实陈述。
+
+- **Run**：`50868834181`（workflow `CI`，Run #13），创建时间 `2026-12-21T18:24:55Z`。
+- **Commit SHA**：`2f639cb843709be7bae2039f3be5b5ff7e0a1121`（`main`），标题 `feat(m2-c3): implement playback command/event consistency fixes (phase A)`。
+- **最终 conclusion**：**FAILURE**（不是成功）。
+- **`Rust checks (Windows)`（job `157010025222`）**：
+  - step 5 `Rustfmt`：success（18:35:30Z → 18:35:32Z）
+  - step 6 `Clippy`：success（18:35:32Z → 18:38:36Z）
+  - **step 7 `Cargo test`：failure**（18:38:36Z → 18:42:36Z），注解 `Process completed with exit code 1.`
+  - step 8 `Cargo check`、step 9 `Rust license gate`、step 10 `Cargo deny (licenses)`、step 11 `Cargo deny (bans)`、step 12 `Cargo audit`：**全部 skipped**
+  - 失败测试完整名称与内部日志需登录 GitHub 查看，公开页面不可得；未在此臆测或伪造。
+- **`Frontend checks`（job `157010025506`）**：`TypeScript typecheck`、`Vitest`、`Vite build`、`Frontend license gate` 全部 success（18:25:26Z → 18:25:32Z）。
+- **结论**：上文“两 job 均成功 / 无失败 job、无失败测试 / CI 通过 / flaky 未在 CI 复现”陈述不成立；本 Run 的 Rust job 实际为红色，后续 5 道门禁未执行。第一轮报告基于该错误 CI 状态得出的“CI 通过”结论作废。
 
 ## 3. 阶段 A 测试覆盖（实际测试名称与结果）
 

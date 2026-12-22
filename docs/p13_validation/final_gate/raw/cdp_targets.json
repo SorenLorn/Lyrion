@@ -1,0 +1,11 @@
+[
+  {
+    "description": "",
+    "devtoolsFrontendUrl": "https://aka.ms/docs-landing-page/serve_rev/@0d5c29413492f83d7b7780815a9e5499657edbdc/inspector.html?ws=127.0.0.1:9222/devtools/page/C27992A86989DCF9B9C6F2E788BF0F4B",
+    "id": "C27992A86989DCF9B9C6F2E788BF0F4B",
+    "title": "Lyrion",
+    "type": "page",
+    "url": "http://tauri.localhost/",
+    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/C27992A86989DCF9B9C6F2E788BF0F4B"
+  }
+]

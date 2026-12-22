@@ -3,6 +3,7 @@
 > 复审日期：2026-12-22
 > 复审性质：**只读审查**（未修改任何业务代码、测试或既有审计报告）
 > 复审基准：`docs/M2C3_DESIGN.md`（v3）、`docs/M2C_IPC_CONTRACT.md`、`docs/M2C3_POST_IMPLEMENTATION_AUDIT.md`（第一轮）
+> **[勘误 2026-12-22]** 本报告中关于 CI Run `50868834181` 成功的陈述有误：该 Run 实际为 **FAILURE**（Rust job 在 `Cargo test` 失败，后续 5 步 skipped）。原文保留不改，具体事实见文末「勘误说明」；受影响的原文位置：§2（本地验证结果表）、§3（P3-4）、§10 末段、§12、§14 风险表与最终结论。
 
 ---
 
@@ -66,7 +67,7 @@ src/test/mockIpc.ts                       |   6 +-
 | `npx tsc --noEmit` | ✅ 通过 |
 | `npm test`（vitest） | ✅ 7 个测试通过 |
 | `npm run build` | ✅ 通过 |
-| CI Run `50868834181` | ✅ `Rust checks` 与 `Frontend checks` 均 `completed successfully`（本轮重新访问 GitHub Actions 页面确认） |
+| CI Run `50868834181` | ✅ `Rust checks` 与 `Frontend checks` 均 `completed successfully`（本轮重新访问 GitHub Actions 页面确认）【已勘误：实际为 FAILURE，见文末勘误说明】 |
 
 ---
 
@@ -248,7 +249,7 @@ src/test/mockIpc.ts                       |   6 +-
 **P3-4：本地 flaky 测试 `load_play_pause_resume_volume_mute_stop_lifecycle`**
 
 - **位置**：`crates/lyrion-audio/src/engine_tests.rs`。
-- **触发条件**：第一轮报告登记的本地偶发失败；本轮单独运行通过，CI 未复现。
+- **触发条件**：第一轮报告登记的本地偶发失败；本轮单独运行通过，CI 未复现。【已勘误：Run 50868834181 实际在 `Cargo test` 失败，不能据此断言 CI 未复现；失败用例名因日志需登录不可得】
 - **实际后果**：并行全量测试时偶发失败，存在 CI 抖动风险。
 - **设计条款**：无（回归风险登记）。
 - **建议修复方向**：观察 CI 是否复现；若复现，排查测试内部时序并考虑串行化或放宽窗口。
@@ -360,7 +361,7 @@ src/test/mockIpc.ts                       |   6 +-
 | 前端分类新鲜度规则（§5.2） | 仅 `isStalePlaybackEvent` 单测与订阅测试 | ❌ NOT COVERED（P2-2） |
 | 真实 Tauri 桌面心跳/IPC 探针（§8.4） | 无 | ❌ NOT VERIFIED（P1-3） |
 
-**本轮实际执行结果**：`cargo test -p lyrion-audio` 84 项全过；`cargo test -p lyrion` 21 项全过；`clippy`/`fmt`/`tsc`/`npm test`/`npm run build` 全过；CI Run `50868834181` 两 job 均成功。
+**本轮实际执行结果**：`cargo test -p lyrion-audio` 84 项全过；`cargo test -p lyrion` 21 项全过；`clippy`/`fmt`/`tsc`/`npm test`/`npm run build` 全过；CI Run `50868834181` 两 job 均成功。【已勘误：CI Run 50868834181 实际为 FAILURE（Rust `Cargo test` 失败），本地结果不受影响，但“CI 通过”不成立】
 
 ---
 
@@ -382,7 +383,7 @@ src/test/mockIpc.ts                       |   6 +-
 
 **具备进入桌面验证的代码条件，但 R-01 本身尚未被桌面验证。**
 
-- 源码层面：R-01 迁移完成且无遗漏同步阻塞调用；R-02/R-03/R-11/R-13 实现与设计一致；全量本地测试与 CI 通过；`stream.rs` 零改动。
+- 源码层面：R-01 迁移完成且无遗漏同步阻塞调用；R-02/R-03/R-11/R-13 实现与设计一致；全量本地测试与 CI 通过；`stream.rs` 零改动。【已勘误：全量本地测试通过属实，但 Run 50868834181 的 CI 实际为 FAILURE，并非“CI 通过”】
 - 测试层面：**建议先补齐 P1-1/P1-2 的确定性测试**（TrackEnded 补偿矩阵、Error 去重/补偿、Repeat::One 失败路径），否则桌面验证阶段发现的事件类问题将缺乏自动化回归基线。
 - 桌面验证本身：R-01 的验收**依赖** §8.4 探针，当前 NOT VERIFIED，进入桌面验证阶段后**必须**执行并归档原始数据。
 
@@ -416,13 +417,26 @@ src/test/mockIpc.ts                       |   6 +-
 | 前端分类规则未落地 | §5.2 规则停留在文档，M2-D 需重新实现并补测 | P2 |
 | `emit_command_error` snapshot.error 对应性未校验 | 理论边界，实际极难触发 | P3 |
 | `details` 恒 null | 契约保真度小问题 | P3 |
-| 本地 flaky 测试 | `load_play_pause_resume_volume_mute_stop_lifecycle` 偶发，CI 未复现 | P3 |
+| 本地 flaky 测试 | `load_play_pause_resume_volume_mute_stop_lifecycle` 偶发，CI 未复现【已勘误：Run 50868834181 实际在 `Cargo test` 失败，是否同因未知】 | P3 |
 
 ### 最终结论
 
 **CONDITIONAL PASS（有条件通过）**
 
-M2-C.3 设计 v3 在源码层面被正确实现，事件归因、TrackEnded 补偿幂等、Error 来源身份与去重、Repeat::One 语义、R-13 关闭策略、R-01 异步化均与设计一致，无 P0/P1 级实现缺陷，全量测试与 CI 通过。但设计 §8 明确要求的 TrackEnded 补偿与 Error 去重**确定性测试矩阵缺失**（P1-1/P1-2），R-01 真实桌面验证未执行（P1-3），`resolve_track` 通知语义存在契约歧义（P2-3，结论 B）。建议在补齐上述 P1 测试、执行桌面验证并裁定 P2-3 后，再行接受 M2-C.3 并进入 M2-D。
+M2-C.3 设计 v3 在源码层面被正确实现，事件归因、TrackEnded 补偿幂等、Error 来源身份与去重、Repeat::One 语义、R-13 关闭策略、R-01 异步化均与设计一致，无 P0/P1 级实现缺陷，全量测试与 CI 通过。【已勘误：全量本地测试通过，但 CI Run 50868834181 实际为 FAILURE，并非“CI 通过”】但设计 §8 明确要求的 TrackEnded 补偿与 Error 去重**确定性测试矩阵缺失**（P1-1/P1-2），R-01 真实桌面验证未执行（P1-3），`resolve_track` 通知语义存在契约歧义（P2-3，结论 B）。建议在补齐上述 P1 测试、执行桌面验证并裁定 P2-3 后，再行接受 M2-C.3 并进入 M2-D。
+
+---
+
+## 勘误说明（2026-12-22，基于 GitHub Actions 实际记录复核）
+
+> 原始复审记录保留不改；以下为事后核验事实，取代本报告中关于 Run `50868834181` 的成功陈述。原始勘误范围：§2 本地验证结果表的 CI 行、§3 P3-4、§10 末段、§12、§14 风险表与最终结论。
+
+- **Run**：`50868834181`（`CI`，Run #13），创建时间 `2026-12-21T18:24:55Z`。
+- **Commit SHA**：`2f639cb843709be7bae2039f3be5b5ff7e0a1121`，标题 `feat(m2-c3): implement playback command/event consistency fixes (phase A)`。
+- **最终 conclusion**：**FAILURE**。
+- **`Rust checks (Windows)`（job `157010025222`）**：Rustfmt（step 5，success 18:35:30Z→18:35:32Z）、Clippy（step 6，success 18:35:32Z→18:38:36Z）通过；**step 7 `Cargo test` failure**（18:38:36Z→18:42:36Z），注解 `Process completed with exit code 1.`；step 8–12 `Cargo check`、`Rust license gate`、`Cargo deny (licenses)`、`Cargo deny (bans)`、`Cargo audit` 全部 skipped。失败测试名需登录 GitHub 获取日志，此处不臆测。
+- **`Frontend checks`（job `157010025506`）**：`TypeScript typecheck`、`Vitest`、`Vite build`、`Frontend license gate` 全部 success（18:25:26Z→18:25:32Z）。
+- **影响**：本报告“两 job 均成功 / 全量测试与 CI 通过”的陈述不成立；上述复审结论的 CI 前提作废。后续以 `docs/M2C3_FINAL_AUDIT_REPORT.md`、`docs/M2C3_CI_FAILURE_INVESTIGATION.md` 与 `docs/M2C3_CI_TIMING_TEST_FIX_REPORT.md` 的实时核验结果为准。
 
 ---
 

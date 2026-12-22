@@ -575,6 +575,268 @@ async function runSuite() {
     check("recovery.playing_again", load.ok && playing.ok && !load.value?.error, results.tests.playback_recovery);
   });
 
+  // Final gate closure (§8.4.3 / §8.4.6): IPC coverage for the previously
+  // omitted repeat/shuffle/previous/list commands plus real Tauri listen ->
+  // unlisten verification.
+  await phase("ipc_command_coverage", async () => {
+    const t: any = { steps: {} };
+    results.tests.ipc_command_coverage = t;
+
+    const roots = await call("coverage.library_list_roots", () => ipc.libraryListRoots(), 8000);
+    const providers = await call("coverage.providers_list", () => ipc.providersList(), 8000);
+    t.roots = {
+      ok: roots.ok,
+      error: roots.error,
+      count: Array.isArray(roots.value) ? roots.value.length : null,
+      first: roots.value?.[0] ?? null,
+    };
+    t.providers = {
+      ok: providers.ok,
+      error: providers.error,
+      count: Array.isArray(providers.value) ? providers.value.length : null,
+      items: providers.value ?? null,
+    };
+    check(
+      "coverage.library_list_roots",
+      roots.ok &&
+        Array.isArray(roots.value) &&
+        roots.value.length >= 1 &&
+        typeof roots.value[0]?.id === "string" &&
+        typeof roots.value[0]?.path === "string" &&
+        (roots.value[0]?.trackCount ?? 0) >= 1,
+      t.roots,
+    );
+    check(
+      "coverage.providers_list",
+      providers.ok &&
+        Array.isArray(providers.value) &&
+        providers.value.some((p) => p.id === "local" && p.enabled === true && p.removed === false),
+      t.providers,
+    );
+
+    // Boundary: Repeat::Off at index 0 -> player_previous returns NOT_FOUND.
+    const q0 = await call(
+      "coverage.set_queue_ready",
+      () => ipc.playerSetQueue(["p13-long", "p13-short-a", "p13-short-b"], null, 0, false),
+      10000,
+    );
+    const prevBoundary = await call("coverage.previous_at_boundary", () => ipc.playerPrevious(), 8000);
+    const afterBoundary = await call("coverage.get_state_after_boundary", () => ipc.playerGetState(), 8000);
+    t.previous_boundary = {
+      setQueueOk: q0.ok,
+      setQueue: q0.value
+        ? {
+            currentIndex: q0.value.queue?.currentIndex,
+            trackId: q0.value.playback?.trackId,
+            status: q0.value.playback?.status,
+          }
+        : null,
+      ok: prevBoundary.ok,
+      error: prevBoundary.error,
+    };
+    t.after_boundary = afterBoundary.value?.playback
+      ? {
+          trackId: afterBoundary.value.playback.trackId,
+          status: afterBoundary.value.playback.status,
+          currentIndex: afterBoundary.value.queue?.currentIndex,
+        }
+      : null;
+    check(
+      "coverage.previous_boundary_error",
+      q0.ok && !prevBoundary.ok && prevBoundary.error?.code === "NOT_FOUND",
+      t.previous_boundary,
+    );
+    check(
+      "coverage.previous_boundary_state_unchanged",
+      afterBoundary.ok &&
+        afterBoundary.value?.playback?.trackId === "p13-long" &&
+        afterBoundary.value?.queue?.currentIndex === 0,
+      t.after_boundary,
+    );
+
+    // Valid player_previous: index 1 -> index 0 (loads p13-long).
+    const q1 = await call(
+      "coverage.set_queue_index1",
+      () => ipc.playerSetQueue(["p13-long", "p13-short-a", "p13-short-b"], { type: "album", id: "p13" }, 1, true),
+      10000,
+    );
+    const seqBeforePrev = seq;
+    const prevValid = await call("coverage.player_previous", () => ipc.playerPrevious(), 8000);
+    t.previous_valid = {
+      setQueueOk: q1.ok,
+      ok: prevValid.ok,
+      error: prevValid.error,
+      playback: prevValid.value?.playback
+        ? { trackId: prevValid.value.playback.trackId, status: prevValid.value.playback.status }
+        : null,
+      queue: prevValid.value?.queue
+        ? { currentIndex: prevValid.value.queue.currentIndex, items: prevValid.value.queue.items.length }
+        : null,
+    };
+    check(
+      "coverage.player_previous_valid",
+      q1.ok &&
+        prevValid.ok &&
+        prevValid.value?.playback?.trackId === "p13-long" &&
+        prevValid.value?.queue?.currentIndex === 0,
+      t.previous_valid,
+    );
+    const prevPlaying = await waitEvent(
+      "player:state",
+      (p) => p.trackId === "p13-long" && p.status === "playing",
+      seqBeforePrev,
+      8000,
+    );
+    t.previous_playing_event = prevPlaying.ok
+      ? {
+          trackId: prevPlaying.event.payload.trackId,
+          epoch: prevPlaying.event.payload.epoch,
+          requestId: prevPlaying.event.payload.requestId,
+        }
+      : null;
+    check("coverage.player_previous_loading", prevPlaying.ok, t.previous_playing_event);
+
+    // player_set_repeat: valid transition, serialized return value, invalid
+    // enum value rejected without changing state, and restore to off.
+    const repAll = await call("coverage.set_repeat_all", () => ipc.playerSetRepeat("all"), 8000);
+    const qAfterRepeat = await call("coverage.get_queue_after_repeat", () => ipc.playerGetQueue(), 8000);
+    t.repeat_all = {
+      ok: repAll.ok,
+      error: repAll.error,
+      repeat: repAll.value?.repeat ?? null,
+      revision: repAll.value?.revision ?? null,
+      queueRepeat: qAfterRepeat.value?.repeat ?? null,
+    };
+    check(
+      "coverage.set_repeat_all",
+      repAll.ok &&
+        repAll.value?.repeat === "all" &&
+        qAfterRepeat.ok &&
+        qAfterRepeat.value?.repeat === "all",
+      t.repeat_all,
+    );
+
+    const repInvalid = await call(
+      "coverage.set_repeat_invalid",
+      () => ipc.playerSetRepeat("bogus" as any),
+      8000,
+    );
+    const qAfterInvalidRepeat = await call(
+      "coverage.get_queue_after_invalid_repeat",
+      () => ipc.playerGetQueue(),
+      8000,
+    );
+    t.repeat_invalid = {
+      ok: repInvalid.ok,
+      error: repInvalid.error,
+      queueRepeat: qAfterInvalidRepeat.value?.repeat ?? null,
+    };
+    check(
+      "coverage.set_repeat_invalid_rejected",
+      !repInvalid.ok &&
+        repInvalid.error?.code !== "P13_TIMEOUT" &&
+        qAfterInvalidRepeat.ok &&
+        qAfterInvalidRepeat.value?.repeat === "all",
+      t.repeat_invalid,
+    );
+
+    const repOff = await call("coverage.set_repeat_off", () => ipc.playerSetRepeat("off"), 8000);
+    t.repeat_off = { ok: repOff.ok, error: repOff.error, repeat: repOff.value?.repeat ?? null };
+    check("coverage.set_repeat_off", repOff.ok && repOff.value?.repeat === "off", t.repeat_off);
+
+    // player_set_shuffle: identity of the current track is preserved while
+    // shuffling; disabling restores the original order; invalid type rejected.
+    const beforeShuffle = await call("coverage.get_state_before_shuffle", () => ipc.playerGetState(), 8000);
+    const shOn = await call("coverage.set_shuffle_true", () => ipc.playerSetShuffle(true), 8000);
+    const afterShuffleOn = await call("coverage.get_state_after_shuffle_on", () => ipc.playerGetState(), 8000);
+    const shOff = await call("coverage.set_shuffle_false", () => ipc.playerSetShuffle(false), 8000);
+    const shInvalid = await call(
+      "coverage.set_shuffle_invalid",
+      () => ipc.playerSetShuffle("yes" as any),
+      8000,
+    );
+    const qAfterShuffle = await call("coverage.get_queue_after_shuffle", () => ipc.playerGetQueue(), 8000);
+    t.shuffle = {
+      beforeTrackId: beforeShuffle.value?.playback?.trackId ?? null,
+      beforeCurrentIndex: beforeShuffle.value?.queue?.currentIndex ?? null,
+      on: shOn.ok ? { shuffle: shOn.value?.shuffle, currentIndex: shOn.value?.currentIndex } : { error: shOn.error },
+      afterOnTrackId: afterShuffleOn.value?.playback?.trackId ?? null,
+      afterOnCurrentIndex: afterShuffleOn.value?.queue?.currentIndex ?? null,
+      off: shOff.ok ? { shuffle: shOff.value?.shuffle, currentIndex: shOff.value?.currentIndex } : { error: shOff.error },
+      invalidOk: shInvalid.ok,
+      invalidError: shInvalid.error,
+      finalShuffle: qAfterShuffle.value?.shuffle ?? null,
+    };
+    check(
+      "coverage.set_shuffle_true_preserves_track",
+      beforeShuffle.ok &&
+        shOn.ok &&
+        shOn.value?.shuffle === true &&
+        afterShuffleOn.ok &&
+        afterShuffleOn.value?.playback?.trackId === beforeShuffle.value?.playback?.trackId &&
+        afterShuffleOn.value?.queue?.currentIndex === beforeShuffle.value?.queue?.currentIndex,
+      t.shuffle,
+    );
+    check(
+      "coverage.set_shuffle_false_and_invalid",
+      shOff.ok &&
+        shOff.value?.shuffle === false &&
+        !shInvalid.ok &&
+        shInvalid.error?.code !== "P13_TIMEOUT" &&
+        qAfterShuffle.ok &&
+        qAfterShuffle.value?.shuffle === false,
+      {
+        off: shOff.value?.shuffle ?? null,
+        invalidOk: shInvalid.ok,
+        finalShuffle: qAfterShuffle.value?.shuffle ?? null,
+      },
+    );
+
+    // Real Tauri listen -> unlisten: after unsubscribing the extra listener it
+    // must receive no further player:state events.
+    const extraDelivered: number[] = [];
+    const unsubExtra = await ipc.subscribePlayerEvents({
+      state: (p) => extraDelivered.push(p.revision),
+    });
+    await call("coverage.unsub.trigger_state_1", () => ipc.playerSetVolume(0.45), 8000);
+    let gotBeforeUnsub = false;
+    const waitStart = performance.now();
+    while (performance.now() - waitStart < 4000) {
+      if (extraDelivered.length > 0) {
+        gotBeforeUnsub = true;
+        break;
+      }
+      await sleep(25);
+    }
+    unsubExtra();
+    const countAfterUnsub = extraDelivered.length;
+    await sleep(100);
+    await call("coverage.unsub.trigger_state_2", () => ipc.playerSetVolume(0.55), 8000);
+    await sleep(400);
+    const countAfterSecond = extraDelivered.length;
+    t.unsubscribe = { gotBeforeUnsub, countAfterUnsub, countAfterSecond };
+    check(
+      "coverage.event_unsubscribe",
+      gotBeforeUnsub && countAfterUnsub >= 1 && countAfterSecond === countAfterUnsub,
+      t.unsubscribe,
+    );
+    await call("coverage.restore_volume", () => ipc.playerSetVolume(0.5), 8000);
+
+    const phaseSamples = results.ipcSamples.filter((s: any) => s.phase === "ipc_command_coverage");
+    const timeouts = phaseSamples.filter((s: any) => s.error?.code === "P13_TIMEOUT").length;
+    t.samples = {
+      count: phaseSamples.length,
+      ok: phaseSamples.filter((s: any) => s.ok).length,
+      failed: phaseSamples.filter((s: any) => !s.ok).length,
+      timeouts,
+    };
+    check(
+      "coverage.no_deadlock_or_timeout",
+      timeouts === 0 && phaseSamples.length >= 15,
+      t.samples,
+    );
+  });
+
   // P1-3-C: continuous IPC during playback commands
   await phase("continuous_ipc_playback", async () => {
     const t: any = { rounds: [] };

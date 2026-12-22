@@ -1,0 +1,41 @@
+2026-12-22T08:26:48.776954Z  INFO Lyrion host started (M2-C: audio engine and player service initialized) data_dir=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod db_path=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod\lyrion.db schema_version=1
+2026-12-22T08:28:55.234798Z  INFO Lyrion host started (M2-C: audio engine and player service initialized) data_dir=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod db_path=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod\lyrion.db schema_version=1
+2026-12-22T08:28:55.411140Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:09.703414Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:19.129461Z ERROR probe reached EOF at 4096 bytes
+2026-12-22T08:29:22.990003Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.990587Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.990744Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.995495Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.995758Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:22.996021Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.000012Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.000785Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.003149Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.007248Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.009943Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.011550Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.012376Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.016561Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T08:29:23.018017Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:55:09.994156Z  INFO Lyrion host started (M2-C: audio engine and player service initialized) data_dir=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod db_path=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod\lyrion.db schema_version=1
+2026-12-22T12:55:10.101798Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:56:07.646196Z  INFO Lyrion host started (M2-C: audio engine and player service initialized) data_dir=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod db_path=G:\Github-Warehouse\Lyrion\target\p13_validation\data_prod\lyrion.db schema_version=1
+2026-12-22T12:56:07.725773Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:56:49.805849Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:56:59.114404Z ERROR probe reached EOF at 4096 bytes
+2026-12-22T12:57:03.087870Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.088915Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.089510Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.091197Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.092405Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.095421Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.096820Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.096992Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.100598Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.101636Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.101804Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.103089Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.105265Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.107834Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1
+2026-12-22T12:57:03.108270Z  INFO IPC app_bootstrap served track_count=6 root_count=1 provider_count=1

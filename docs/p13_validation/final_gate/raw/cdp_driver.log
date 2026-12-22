@@ -1,0 +1,44 @@
+[2026-12-22T12:56:49.254Z] targets: page:http://tauri.localhost/
+[2026-12-22T12:56:49.255Z] connected target: page http://tauri.localhost/ title=Lyrion
+[2026-12-22T12:56:49.328Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\01_startup_production_shell.png
+[2026-12-22T12:56:49.328Z] startup page captured: {"ready":"complete","href":"http://tauri.localhost/","title":"Lyrion","text":"Lyrion\n\nM1 本地曲库基础设施 — 离线优先\n\n后端已就绪 · Lyrion 0.1.0 · 契约版本 1\n\n曲库根：1\n可播放曲目：6\nProvider：1\n播放状态：idle\n\n播放器、音频引擎、歌词、Navidrome 与插件系统尚未实现；扫描与曲库功能将在后续 M1 任务中接入。","hasTauriInternals":true}
+[2026-12-22T12:56:49.329Z] navigating to http://tauri.localhost/scripts/p13_validation/web/p13.html
+[2026-12-22T12:56:49.585Z] phase -> boot (controlState=starting)
+[2026-12-22T12:56:49.585Z] status: phase=boot controlState=starting done=false clicks=0
+[2026-12-22T12:56:49.957Z] phase -> baseline_idle (controlState=starting)
+[2026-12-22T12:56:49.997Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\02_phase_baseline_idle.png
+[2026-12-22T12:56:52.636Z] status: phase=baseline_idle controlState=starting done=false clicks=0
+[2026-12-22T12:56:53.017Z] phase -> playback_lifecycle (controlState=starting)
+[2026-12-22T12:56:53.059Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\03_phase_playback_lifecycle.png
+[2026-12-22T12:56:55.690Z] status: phase=playback_lifecycle controlState=starting done=false clicks=0
+[2026-12-22T12:56:55.814Z] phase -> track_ended_auto_advance (controlState=starting)
+[2026-12-22T12:56:55.865Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\04_phase_track_ended_auto_advance.png
+[2026-12-22T12:56:58.756Z] status: phase=track_ended_auto_advance controlState=starting done=false clicks=0
+[2026-12-22T12:56:59.141Z] phase -> error_corrupt_file (controlState=starting)
+[2026-12-22T12:56:59.199Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\05_phase_error_corrupt_file.png
+[2026-12-22T12:56:59.467Z] phase -> playback_recovery (controlState=starting)
+[2026-12-22T12:56:59.593Z] phase -> ipc_command_coverage (controlState=starting)
+[2026-12-22T12:57:00.483Z] phase -> continuous_ipc_playback (controlState=starting)
+[2026-12-22T12:57:01.528Z] phase -> stress_concurrent_reads (controlState=starting)
+[2026-12-22T12:57:01.574Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\06_phase_stress_concurrent_reads.png
+[2026-12-22T12:57:01.710Z] phase -> stress_concurrent_controls (controlState=starting)
+[2026-12-22T12:57:01.836Z] status: phase=stress_concurrent_controls controlState=starting done=false clicks=0
+[2026-12-22T12:57:02.083Z] phase -> stress_mixed (controlState=starting)
+[2026-12-22T12:57:02.454Z] phase -> stress_error_paths (controlState=starting)
+[2026-12-22T12:57:02.704Z] phase -> stress_mass_queries (controlState=starting)
+[2026-12-22T12:57:02.769Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\07_phase_stress_mass_queries.png
+[2026-12-22T12:57:03.153Z] phase -> stress_slow_set_queue (controlState=starting)
+[2026-12-22T12:57:03.201Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\08_phase_stress_slow_set_queue.png
+[2026-12-22T12:57:03.445Z] phase -> stress_interaction (controlState=starting)
+[2026-12-22T12:57:03.484Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\09_phase_stress_interaction.png
+[2026-12-22T12:57:03.743Z] interaction button rect: {"x":139.3125,"y":70,"w":250.625,"h":40}
+[2026-12-22T12:57:04.582Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\xx_interaction_probe.png
+[2026-12-22T12:57:04.583Z] dispatched 10 real CDP mouse clicks; finishInteraction=ok
+[2026-12-22T12:57:04.705Z] phase -> before_close (controlState=interaction_done)
+[2026-12-22T12:57:04.830Z] controlState=await_close; collecting results and closing window
+[2026-12-22T12:57:04.857Z] page_results.json saved (213389 chars)
+[2026-12-22T12:57:04.894Z] screenshot saved: docs\p13_validation\final_gate\raw\screenshots\99_before_close_playing.png
+[2026-12-22T12:57:05.032Z] lyrion.exe present before close: 1
+[2026-12-22T12:57:05.429Z] WM_CLOSE (CloseMainWindow) sent: true
+[2026-12-22T12:57:05.704Z] close result: {"method":"WM_CLOSE via Process.CloseMainWindow (user window close path)","closeTriggeredAt":1797944225032,"closeTriggeredAtIso":"2026-12-22T12:57:05.032Z","exitDetectedAt":1797944225704,"exitDetectedAtIso":"2026-12-22T12:57:05.704Z","exitDurationMs":672,"exited":true,"closeSent":true,"lyrionProcessCountBeforeClose":1}
+[2026-12-22T12:57:05.711Z] driver finished; error=null

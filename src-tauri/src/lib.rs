@@ -15,7 +15,7 @@ use lyrion_core::{
     ApiError, ApiErrorCode, ApiResult, AppInfo, BootstrapData, DiagnosticsAudio, DiagnosticsData,
     DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, LibraryRoot, LibrarySummary, OutputDevice,
     PlaybackStateSnapshot, PlayerStateView, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
-    ScanStatus, SettingValues, API_VERSION,
+    ScanInfo, ScanStatus, SettingValues, API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
@@ -111,6 +111,56 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Pure scan-status selection shared by `app_bootstrap` and `diagnostics_get`.
+fn active_scan_from_latest(latest_scan: Option<&ScanInfo>) -> Option<ScanInfo> {
+    latest_scan
+        .filter(|scan| matches!(scan.status, ScanStatus::Queued | ScanStatus::Running))
+        .cloned()
+}
+
+/// Pure player/queue selection for `app_bootstrap`: use the engine snapshot when
+/// available, otherwise serve an idle snapshot carrying the persisted audio
+/// settings.
+fn bootstrap_player_and_queue(
+    player_state: Option<ApiResult<PlayerStateView>>,
+    settings: &SettingValues,
+) -> (PlaybackStateSnapshot, QueueSnapshot) {
+    match player_state {
+        Some(Ok(view)) => (view.playback, view.queue),
+        Some(Err(error)) => {
+            tracing::warn!("player state unavailable, serving idle: {error}");
+            let mut snap = PlaybackStateSnapshot::idle(now_ms());
+            snap.volume = settings.audio.volume;
+            snap.muted = settings.audio.muted;
+            (snap, QueueSnapshot::empty())
+        }
+        None => {
+            let mut snap = PlaybackStateSnapshot::idle(now_ms());
+            snap.volume = settings.audio.volume;
+            snap.muted = settings.audio.muted;
+            (snap, QueueSnapshot::empty())
+        }
+    }
+}
+
+/// Pure player-state mapping for `diagnostics_get`. The getter is consumed once
+/// by `FnOnce`, so one state read derives both the audio status and device name.
+fn diagnostics_audio_fields<F>(get_player_state: Option<F>) -> (String, Option<String>)
+where
+    F: FnOnce() -> ApiResult<PlayerStateView>,
+{
+    match get_player_state {
+        Some(get_state) => match get_state() {
+            Ok(view) => (
+                "initialized".into(),
+                view.playback.output_device.map(|device| device.name),
+            ),
+            Err(_) => ("error".into(), None),
+        },
+        None => ("not_initialized".into(), None),
+    }
+}
+
 #[tauri::command]
 async fn app_bootstrap(
     app: tauri::AppHandle,
@@ -125,32 +175,10 @@ async fn app_bootstrap(
         let root_count = db.root_count()?;
         let providers = db.list_provider_infos()?;
         let latest_scan = db.latest_scan_task()?;
-        let active_scan = latest_scan.as_ref().and_then(|scan| {
-            if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
-                Some(scan.clone())
-            } else {
-                None
-            }
-        });
+        let active_scan = active_scan_from_latest(latest_scan.as_ref());
 
-        let (player, queue) = match player {
-            Some(p) => match p.get_state() {
-                Ok(view) => (view.playback, view.queue),
-                Err(e) => {
-                    tracing::warn!("player state unavailable, serving idle: {e}");
-                    let mut snap = PlaybackStateSnapshot::idle(now_ms());
-                    snap.volume = settings.audio.volume;
-                    snap.muted = settings.audio.muted;
-                    (snap, QueueSnapshot::empty())
-                }
-            },
-            None => {
-                let mut snap = PlaybackStateSnapshot::idle(now_ms());
-                snap.volume = settings.audio.volume;
-                snap.muted = settings.audio.muted;
-                (snap, QueueSnapshot::empty())
-            }
-        };
+        let (player, queue) =
+            bootstrap_player_and_queue(player.map(|handle| handle.get_state()), &settings);
 
         tracing::info!(
             track_count,
@@ -211,13 +239,7 @@ async fn diagnostics_get(
     let player = state.player.as_ref().map(|p| p.handle());
     run_blocking(move || {
         let latest_scan = db.latest_scan_task()?;
-        let active = latest_scan.as_ref().and_then(|scan| {
-            if matches!(scan.status, ScanStatus::Queued | ScanStatus::Running) {
-                Some(scan.clone())
-            } else {
-                None
-            }
-        });
+        let active = active_scan_from_latest(latest_scan.as_ref());
         let schema_version = db.schema_version().map_err(|e| e.to_api_error())?;
         let size_bytes = fs::metadata(&db_path).ok().map(|m| m.len());
         let providers = db
@@ -238,16 +260,8 @@ async fn diagnostics_get(
         let settings = db.load_settings()?;
         // One player state read derives both the audio status and the device
         // name, avoiding two blocking player calls.
-        let (audio_status, device_name) = match player {
-            Some(p) => match p.get_state() {
-                Ok(view) => (
-                    "initialized".into(),
-                    view.playback.output_device.map(|d| d.name),
-                ),
-                Err(_) => ("error".into(), None),
-            },
-            None => ("not_initialized".into(), None),
-        };
+        let (audio_status, device_name) =
+            diagnostics_audio_fields(player.map(|handle| move || handle.get_state()));
         Ok(DiagnosticsData {
             app: app_info(&app),
             db: DiagnosticsDb {
@@ -514,6 +528,9 @@ impl Drop for AppState {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     #[test]
     fn data_dir_override_only_used_when_non_empty() {
         // The real path resolution lives in Tauri's `app_data_dir`; here we
@@ -523,6 +540,279 @@ mod tests {
         assert_eq!(
             parsed["app"]["appDirectoriesOverride"]["data"],
             serde_json::json!("$DATA/Lyrion")
+        );
+    }
+
+    #[test]
+    fn run_blocking_runs_off_calling_thread_passes_values_and_maps_panic_to_internal() {
+        let caller = std::thread::current().id();
+        let ran_on = tauri::async_runtime::block_on(run_blocking(move || {
+            Ok::<_, ApiError>(std::thread::current().id())
+        }))
+        .expect("Ok passthrough");
+        assert_ne!(
+            ran_on, caller,
+            "run_blocking closure must run on a different thread"
+        );
+
+        let value = tauri::async_runtime::block_on(run_blocking(|| Ok::<_, ApiError>(42)))
+            .expect("value passthrough");
+        assert_eq!(value, 42);
+
+        let err = tauri::async_runtime::block_on(run_blocking(|| {
+            Err::<u32, _>(ApiError::validation("bad input"))
+        }))
+        .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "bad input");
+
+        let err = tauri::async_runtime::block_on(run_blocking::<(), _>(|| {
+            panic!("blocking task panic for test");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            ApiErrorCode::Internal,
+            "JoinError must map to INTERNAL"
+        );
+        assert!(err.message.contains("blocking task"));
+    }
+
+    #[test]
+    fn diagnostics_audio_fields_reads_player_state_exactly_once() {
+        let calls = AtomicUsize::new(0);
+        let (status, device) = diagnostics_audio_fields(Some(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PlayerStateView {
+                playback: PlaybackStateSnapshot {
+                    output_device: Some(OutputDevice {
+                        id: Some("dev-1".into()),
+                        name: "Speakers".into(),
+                    }),
+                    ..PlaybackStateSnapshot::idle(0)
+                },
+                queue: QueueSnapshot::empty(),
+            })
+        }));
+        assert_eq!(status, "initialized");
+        assert_eq!(device.as_deref(), Some("Speakers"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "diagnostics_get must call get_state exactly once"
+        );
+
+        let (status, device) = diagnostics_audio_fields(Some(|| {
+            Err::<PlayerStateView, _>(ApiError::internal("player unavailable"))
+        }));
+        assert_eq!(status, "error");
+        assert_eq!(device, None);
+
+        let (status, device) = diagnostics_audio_fields::<fn() -> ApiResult<PlayerStateView>>(None);
+        assert_eq!(status, "not_initialized");
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn bootstrap_player_and_queue_prefers_engine_and_falls_back_to_idle_settings() {
+        let mut settings = SettingValues::default();
+        settings.audio.volume = 0.35;
+        settings.audio.muted = true;
+
+        let playback = PlaybackStateSnapshot {
+            status: lyrion_core::PlaybackStatus::Playing,
+            volume: 0.35,
+            muted: true,
+            ..PlaybackStateSnapshot::idle(0)
+        };
+        let queue = QueueSnapshot {
+            revision: 7,
+            ..QueueSnapshot::empty()
+        };
+        let (selected_playback, selected_queue) = bootstrap_player_and_queue(
+            Some(Ok(PlayerStateView {
+                playback: playback.clone(),
+                queue: queue.clone(),
+            })),
+            &settings,
+        );
+        assert_eq!(selected_playback, playback);
+        assert_eq!(selected_queue, queue);
+
+        for player_state in [Some(Err(ApiError::internal("player unavailable"))), None] {
+            let (idle_playback, idle_queue) = bootstrap_player_and_queue(player_state, &settings);
+            assert_eq!(idle_playback.status, lyrion_core::PlaybackStatus::Idle);
+            assert_eq!(idle_playback.volume, 0.35);
+            assert!(idle_playback.muted);
+            assert!(idle_queue.items.is_empty());
+        }
+    }
+
+    fn scan_info(status: ScanStatus) -> ScanInfo {
+        ScanInfo {
+            id: "scan-1".into(),
+            root_ids: vec!["root-1".into()],
+            mode: lyrion_core::ScanMode::Full,
+            status,
+            phase: None,
+            started_at: None,
+            finished_at: None,
+            discovered: 0,
+            processed: 0,
+            added: 0,
+            updated: 0,
+            moved: 0,
+            missing_marked: 0,
+            skipped: 0,
+            errors: 0,
+            error_message: None,
+            current_path_hint: None,
+            root_results: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn active_scan_from_latest_only_keeps_queued_or_running() {
+        assert!(active_scan_from_latest(None).is_none());
+        for status in [ScanStatus::Queued, ScanStatus::Running] {
+            let active = active_scan_from_latest(Some(&scan_info(status))).expect("active scan");
+            assert_eq!(active.status, status);
+        }
+        for status in [
+            ScanStatus::Completed,
+            ScanStatus::Failed,
+            ScanStatus::Cancelled,
+        ] {
+            assert!(active_scan_from_latest(Some(&scan_info(status))).is_none());
+        }
+    }
+
+    fn strip_comments_and_strings(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'/') {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            } else if c == '"' {
+                out.push(' ');
+                while let Some(next) = chars.next() {
+                    if next == '\\' {
+                        let _ = chars.next();
+                    } else if next == '"' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn command_bodies(source: &str) -> Vec<(String, String)> {
+        let stripped = strip_comments_and_strings(source);
+        let mut out = Vec::new();
+        let mut search = 0usize;
+        while let Some(rel) = stripped[search..].find("#[tauri::command]") {
+            let attr = search + rel;
+            let after = attr + "#[tauri::command]".len();
+            let fn_kw = stripped[after..]
+                .find("fn ")
+                .map(|offset| after + offset)
+                .expect("command function");
+            let head = stripped[after..fn_kw].trim();
+            assert!(
+                head.starts_with("async"),
+                "Tauri command near byte {attr} must be an async fn"
+            );
+            let name_start = fn_kw + 3;
+            let name_end = stripped[name_start..]
+                .find('(')
+                .map(|offset| name_start + offset)
+                .expect("command name");
+            let name = stripped[name_start..name_end].trim().to_string();
+            let open = stripped[name_end..]
+                .find('{')
+                .map(|offset| name_end + offset)
+                .expect("command body");
+            let mut depth = 1usize;
+            let mut close = None;
+            for (offset, ch) in stripped[open + 1..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + 1 + offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.unwrap_or_else(|| panic!("unbalanced braces in command {name}"));
+            out.push((name, stripped[open + 1..close].to_string()));
+            search = close + 1;
+        }
+        out
+    }
+
+    #[test]
+    fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
+        let bodies = command_bodies(include_str!("lib.rs"));
+        assert_eq!(bodies.len(), 21, "expected 21 Tauri commands");
+        let blocking_calls = [
+            "db.load_settings(",
+            "db.library_counts(",
+            "db.root_count(",
+            "db.list_provider_infos(",
+            "db.latest_scan_task(",
+            "db.list_roots(",
+            "db.schema_version(",
+            "handle.get_state(",
+            "handle.get_queue(",
+            "handle.load(",
+            "handle.play(",
+            "handle.pause(",
+            "handle.stop(",
+            "handle.seek(",
+            "handle.set_volume(",
+            "handle.set_muted(",
+            "handle.set_output_device(",
+            "handle.next(",
+            "handle.previous(",
+            "handle.set_repeat(",
+            "handle.set_shuffle(",
+            "handle.set_queue(",
+            "p.get_state(",
+            "list_audio_output_devices(",
+        ];
+        for (name, body) in &bodies {
+            let pos = body.find("run_blocking(").unwrap_or_else(|| {
+                panic!("command {name} must run blocking work via run_blocking")
+            });
+            let direct = &body[..pos];
+            for pattern in blocking_calls {
+                assert!(
+                    !direct.contains(pattern),
+                    "command {name} calls {pattern} outside run_blocking"
+                );
+            }
+        }
+        let diagnostics = bodies
+            .iter()
+            .find(|(name, _)| name == "diagnostics_get")
+            .map(|(_, body)| body)
+            .expect("diagnostics_get command");
+        assert_eq!(
+            diagnostics.matches("get_state()").count(),
+            1,
+            "diagnostics_get must call get_state() exactly once"
         );
     }
 }

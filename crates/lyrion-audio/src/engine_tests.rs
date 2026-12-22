@@ -280,10 +280,16 @@ impl OpenGate {
     fn wait(&self) {
         self.entered.store(true, Ordering::Release);
         let mut guard = self.proceed.lock().unwrap();
+        // Safety timeout only: it must stay well above COMMAND_ACK_TIMEOUT (5 s)
+        // so the gate never opens by itself while a test is deliberately
+        // waiting for the command ack timeout to elapse.
+        let safety_timeout = Duration::from_secs(15);
         while !*guard {
-            let (next, _) = self.cv.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+            let (next, timeout) = self.cv.wait_timeout(guard, safety_timeout).unwrap();
             guard = next;
-            if !*guard {
+            // Only an actual timeout may break the wait; a non-timeout
+            // wakeup (e.g. a spurious condvar wakeup) keeps waiting.
+            if *guard || timeout.timed_out() {
                 break;
             }
         }
@@ -497,12 +503,17 @@ fn load_play_pause_resume_volume_mute_stop_lifecycle() {
     assert!(handle.snapshot().muted);
     handle.set_muted(false).unwrap();
     handle.set_volume(1.0).unwrap();
-    let out = factory.pump_latest(2_000);
-    let tail = &out[(2_000 - 500) * 2..];
+    // The fake callback is pumped faster than real time, so wait (bounded) for
+    // the decoder to supply PCM instead of assuming it is already buffered.
+    let mut unmuted_tail_peak = 0.0f32;
+    let unmuted_audible = wait_until(5000, || {
+        let out = factory.pump_latest(2_000);
+        unmuted_tail_peak = peak(&out[(2_000 - 500) * 2..]);
+        unmuted_tail_peak > 0.3
+    });
     assert!(
-        peak(tail) > 0.3,
-        "unmuted tail peak {} diag={:?} snap={:?}",
-        peak(tail),
+        unmuted_audible,
+        "unmuted tail peak {unmuted_tail_peak} diag={:?} snap={:?}",
         handle.diagnostics(),
         handle.snapshot()
     );

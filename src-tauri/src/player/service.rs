@@ -929,7 +929,18 @@ impl PlayerLoopState {
     /// from the queue. See `docs/M2C3_DESIGN.md` §4.2.7/§4.3.3.
     fn emit_command_error(&mut self, request_id: u64, error: ApiError) {
         let snapshot = self.engine.snapshot();
-        if snapshot.error.is_some() {
+        // Only reuse the snapshot error signature when the snapshot error was
+        // produced by this command. A pure command failure (e.g. invalid
+        // volume) does not write snapshot.error, so a stale error left by an
+        // earlier command must not lend its epoch/error_revision or dedup
+        // signature to this request.
+        let snapshot_error_is_this_command =
+            snapshot.error.as_ref().is_some_and(|snapshot_error| {
+                snapshot_error.code == error.code
+                    && snapshot_error.message == error.message
+                    && snapshot.request_id == Some(request_id)
+            });
+        if snapshot_error_is_this_command {
             let revision = snapshot.error_revision.unwrap_or(snapshot.revision);
             let sig = ErrorSig {
                 epoch: snapshot.epoch,
@@ -1365,9 +1376,11 @@ mod tests {
             self.entered.store(true, Ordering::Release);
             let mut guard = self.proceed.lock().unwrap();
             while !*guard {
-                let (next, _) = self.cv.wait_timeout(guard, Duration::from_secs(5)).unwrap();
+                let (next, timeout) = self.cv.wait_timeout(guard, Duration::from_secs(5)).unwrap();
                 guard = next;
-                if !*guard {
+                // Only an actual timeout may break the wait; a non-timeout
+                // wakeup (e.g. a spurious condvar wakeup) keeps waiting.
+                if *guard || timeout.timed_out() {
                     // Safety timeout so a failed test cannot hang the suite.
                     break;
                 }
@@ -3368,6 +3381,106 @@ mod tests {
         let q = rig.handle.get_queue().unwrap();
         assert_eq!(q.items.len(), 2);
         assert_eq!(q.current_index, Some(0));
+
+        rig.shutdown();
+    }
+
+    /// P1-07 repro: a stale `snapshot.error` left by an earlier command must not
+    /// make a later pure command failure reuse the old `error_revision` or be
+    /// suppressed by the earlier error's signature across request ids.
+    #[test]
+    fn pure_command_failure_after_stale_snapshot_error_is_not_suppressed() {
+        let rig = start_rig(&["a"]);
+        rig.handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+
+        // 1) First command failure: seek fails with AUDIO_SEEK_UNSUPPORTED and
+        //    the engine records it in snapshot.error (request id 2).
+        rig.engine.set_fail_next_seek(true);
+        let err = rig.handle.seek(0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::AudioSeekUnsupported);
+        let after_seek = rig.engine.snapshot();
+        assert_eq!(
+            after_seek.error.as_ref().map(|e| e.code),
+            Some(ApiErrorCode::AudioSeekUnsupported)
+        );
+        assert_eq!(after_seek.request_id, Some(2));
+        let stale_error_revision = after_seek
+            .error_revision
+            .expect("seek failure recorded error_revision");
+
+        // An unrelated state publish carries the unchanged error and keeps the
+        // original error_revision (real engine publish_state semantics).
+        rig.engine.mutate_silent(|snap| {
+            snap.revision += 1;
+        });
+        let snapshot_revision = rig.engine.snapshot().revision;
+        assert!(snapshot_revision > stale_error_revision);
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["requestId"], 2);
+        assert_eq!(errors[0]["code"], "AUDIO_SEEK_UNSUPPORTED");
+        assert_eq!(
+            errors[0]["revision"],
+            serde_json::json!(stale_error_revision)
+        );
+
+        // 2) Second command failure (request id 3): invalid volume is rejected
+        //    by the engine without writing snapshot.error. The stale seek error
+        //    is still present and must not be treated as this command's error.
+        let err = rig.handle.set_volume(1.5).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert!(
+            rig.engine.snapshot().error.is_some(),
+            "stale snapshot.error is intentionally left uncleared"
+        );
+
+        // 3) Third command failure (request id 4): same code/message as the
+        //    second failure. It must be announced with its own request id and
+        //    must not be suppressed by the previous command error signature.
+        let err = rig.handle.set_volume(-0.1).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(
+            errors.len(),
+            3,
+            "each failed request must announce exactly one player:error"
+        );
+
+        for (index, expected_rid) in [(1usize, 3u64), (2usize, 4u64)] {
+            assert_eq!(errors[index]["requestId"], expected_rid);
+            assert_eq!(errors[index]["code"], "VALIDATION");
+            assert_eq!(
+                errors[index]["epoch"], 1,
+                "new command error carries the current snapshot epoch"
+            );
+            assert_eq!(
+                errors[index]["trackId"], "a",
+                "new command error uses the current snapshot track"
+            );
+            assert_eq!(
+                errors[index]["revision"],
+                serde_json::json!(snapshot_revision),
+                "pure command failure must not reuse the stale error_revision"
+            );
+        }
+
+        // The stale snapshot error remains deduped against its own earlier
+        // announcement; reconcile must not announce it again.
+        rig.handle.get_state().unwrap();
+        let errors = rig.sink.events_named("player:error");
+        assert_eq!(
+            errors.len(),
+            3,
+            "stale snapshot error must not be re-announced by reconcile"
+        );
+        assert_eq!(
+            rig.engine.snapshot().error.map(|e| e.code),
+            Some(ApiErrorCode::AudioSeekUnsupported)
+        );
 
         rig.shutdown();
     }

@@ -1,5 +1,5 @@
 import type { SongResult } from '../../../../types';
-import type { CollectionResource } from '../../shared/resource.contract';
+import type { CollectionDetail, CollectionLoadError, CollectionResource } from '../../shared/resource.contract';
 import { getPlaybackSongKey } from '../../../../utils/appPlaybackGuards';
 import { createCollectionResourceState } from './collectionResourceState.service';
 
@@ -8,8 +8,18 @@ import { createCollectionResourceState } from './collectionResourceState.service
 // 曲目变了就换一个新资源，所以它不需要「重新加载」。
 // status 传 'loading'：曲目还在读（Folia 歌单的条目是打开时才从库里读的），读到之后宿主换一个就绪的新资源。
 
-export const createStaticCollectionResource = (key: string, tracks: SongResult[], status: 'ready' | 'loading' = 'ready'): CollectionResource => {
-    const state = createCollectionResourceState(key, 'static', { status, tracks });
+export const createStaticCollectionResource = (
+    key: string,
+    tracks: SongResult[],
+    status: 'ready' | 'loading' | 'error' = 'ready',
+    options: { detail?: CollectionDetail | null; error?: CollectionLoadError | null } = {},
+): CollectionResource => {
+    const state = createCollectionResourceState(key, 'static', {
+        status,
+        tracks,
+        detail: options.detail ?? null,
+        error: options.error ?? null,
+    });
     const commitTracks = (next: SongResult[]) => state.set({ tracks: next }, 'urgent');
 
     return {

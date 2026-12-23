@@ -28,6 +28,8 @@ import {
 import { createLibraryPlaybackPort } from './createLibraryPlaybackPort';
 import { createLibraryMutationPort } from './createLibraryMutationPort';
 import { useCollectionResource } from '../core/collection/resource/useCollectionResource';
+import type { CollectionDetail, CollectionLoadError } from '../core/shared/resource.contract';
+import { findLyrionAlbum, findLyrionArtist, isLyrionLibraryActive, loadLyrionAlbum } from '../../services/lyrionLibraryBridge';
 import { useCollectionMutations } from '../core/collection/mutations/useCollectionMutations';
 import { useArtistResource } from '../core/artist/useArtistResource';
 import type { LibraryLocalCatalogSnapshot } from '../core/home/home.contract';
@@ -134,6 +136,27 @@ const HOME_HIDDEN_AFTER_SECONDS = 0.45;
 const getPersistentCoverUrl = (url?: string) => (
     url && !url.startsWith('blob:') ? url : undefined
 );
+
+/** F4-B: turn a failed Rust album load into the collection resource error shape the suites already render. */
+const toCollectionLoadError = (error: unknown): CollectionLoadError => {
+    const record = error as { message?: unknown } | null;
+    const message = record && typeof record.message === 'string' && record.message.trim().length > 0
+        ? record.message
+        : error instanceof Error && error.message
+            ? error.message
+            : String(error ?? '');
+    return { kind: 'generic', message, cause: error };
+};
+
+/** Only real non-empty string/number ids may open a Rust album or artist page. */
+const toEntityId = (value: unknown): string | null => {
+    if (typeof value === 'string') {
+        const id = value.trim();
+        return id.length > 0 ? id : null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    return null;
+};
 
 const resolveLocalCollectionCoverUrlFromTracks = (
     tracks: UnifiedSong[],
@@ -331,7 +354,71 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
 
     // 本地集合的曲目在渲染期算好：放在 effect 里的话，新打开的网格第一帧会带着上一个集合的曲目。
     // Folia 聚合歌单（描述带 playlistId）的曲目是歌单的全部条目，混着各个来源；别的本地集合按 songIds 从曲库里取。
+    // F4-B: a Tauri local album loads `library_get_album` + paginated `library_get_album_tracks`
+    // through the bridge; its detail/tracks/error feed the original collection resource.
+    type LyrionAlbumState = {
+        id: string;
+        status: 'loading' | 'ready' | 'error';
+        tracks: SongResult[];
+        detail: CollectionDetail | null;
+        error: CollectionLoadError | null;
+    };
+    const lyrionLibraryActive = isLyrionLibraryActive();
+    const lyrionAlbumId = lyrionLibraryActive
+        && liveSelectedCollection
+        && isLocalGridViewCollection(liveSelectedCollection)
+        && liveSelectedCollection.type === 'album'
+        && !liveSelectedCollection.playlistId
+        && String(liveSelectedCollection.id).trim().length > 0
+        ? String(liveSelectedCollection.id)
+        : null;
+    const [lyrionAlbumState, setLyrionAlbumState] = useState<LyrionAlbumState | null>(null);
+    useEffect(() => {
+        if (!lyrionAlbumId) {
+            setLyrionAlbumState(null);
+            return;
+        }
+        let cancelled = false;
+        setLyrionAlbumState(previous => (
+            previous && previous.id === lyrionAlbumId && previous.status === 'ready'
+                ? previous
+                : { id: lyrionAlbumId, status: 'loading', tracks: [], detail: null, error: null }
+        ));
+        void loadLyrionAlbum(lyrionAlbumId).then(result => {
+            if (cancelled) return;
+            const album = result.detail;
+            setLyrionAlbumState({
+                id: lyrionAlbumId,
+                status: 'ready',
+                tracks: result.songs,
+                detail: {
+                    id: album.id,
+                    name: album.title,
+                    type: 'album',
+                    ...(album.artistDisplay ? { description: album.artistDisplay, albumArtist: album.artistDisplay } : {}),
+                    trackCount: album.trackCount,
+                    ...(album.releaseYear !== null ? { albumYear: album.releaseYear } : {}),
+                    ...(album.genres.length > 0 ? { albumGenre: album.genres.join(' / ') } : {}),
+                    ...(album.durationMs !== null ? { albumDuration: album.durationMs / 1000 } : {}),
+                },
+                error: null,
+            });
+        }, error => {
+            if (cancelled) return;
+            setLyrionAlbumState({
+                id: lyrionAlbumId,
+                status: 'error',
+                tracks: [],
+                detail: null,
+                error: toCollectionLoadError(error),
+            });
+        });
+        return () => { cancelled = true; };
+    }, [lyrionAlbumId]);
+    const activeLyrionAlbum = lyrionAlbumId && lyrionAlbumState?.id === lyrionAlbumId ? lyrionAlbumState : null;
+    const lyrionAlbumTracks = activeLyrionAlbum?.tracks;
     const localTracks = useMemo(() => {
+        if (lyrionAlbumId) return (lyrionAlbumTracks ?? []) as UnifiedSong[];
         if (!liveSelectedCollection || !isLocalGridViewCollection(liveSelectedCollection)) return undefined;
         if (liveSelectedCollection.playlistId) {
             // 条目还在读（或这一份是上一张歌单的）：先是空的，读到了再换上。
@@ -339,7 +426,7 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
             return (playlist ? resolveFoliaPlaylistTracks(playlist, surfaceProps.localSongs, localLibraryCatalog) : []) as UnifiedSong[];
         }
         return resolveLocalGridViewTracks(liveSelectedCollection, surfaceProps.localSongs, localLibraryCatalog) as UnifiedSong[];
-    }, [liveSelectedCollection, localLibraryCatalog, openPlaylist, surfaceProps.localSongs]);
+    }, [liveSelectedCollection, localLibraryCatalog, openPlaylist, surfaceProps.localSongs, lyrionAlbumId, lyrionAlbumTracks]);
     // 宿主持有集合资源，网格（以及别的 renderer）只订阅它：切换 renderer 不会重新请求。
     // 宿主自己不订阅快照，所以分页到达不会让首页这棵大树重渲染。歌手页同理，见下面的 artistResource。
     const collectionResource = useCollectionResource({
@@ -347,8 +434,12 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
         currentUserId: surfaceProps.user?.id,
         localTracks,
         // Folia 歌单的条目还没读到：资源是加载中，不是「就绪的空歌单」（读失败了就不再等，按空的显示，错误在日志里）。
-        localTracksLoading: Boolean(liveSelectedCollection && isLocalGridViewCollection(liveSelectedCollection) && liveSelectedCollection.playlistId)
-            && !isOpenPlaylistLoaded && !isOpenPlaylistFailed,
+        localTracksLoading: lyrionAlbumId
+            ? !activeLyrionAlbum || activeLyrionAlbum.status === 'loading'
+            : Boolean(liveSelectedCollection && isLocalGridViewCollection(liveSelectedCollection) && liveSelectedCollection.playlistId)
+                && !isOpenPlaylistLoaded && !isOpenPlaylistFailed,
+        localDetail: lyrionAlbumId ? activeLyrionAlbum?.detail ?? null : null,
+        localError: lyrionAlbumId ? activeLyrionAlbum?.error ?? null : null,
     });
     // 歌手资源：宿主按导航栈里那一层的 collectionKey 持有（本地描述的 id 会在 catalog 就绪后改写，不拿它算 key），
     // 本地歌手由宿主这一份 catalog 派生（歌手页不再自带第二个 catalog 实例）。宿主同样不订阅它的快照。
@@ -485,6 +576,32 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
                 coverUrl: albumCoverUrl,
             });
         } else if (source === 'local') {
+            if (isLyrionLibraryActive()) {
+                // F4-B: real Rust album id. The detail page loads library_get_album
+                // and paginated library_get_album_tracks; no Dexie catalog lookup.
+                const id = toEntityId(albumId);
+                if (!id) return;
+                const known = findLyrionAlbum(id);
+                // Only when opened from a real local artist page do we know the
+                // album's artist entity id (the Rust artist page's own id).
+                const fromArtist = selectedCollection.type === 'artist' && selectedCollection.source === 'local'
+                    && String(selectedCollection.id).trim().length > 0
+                    ? [{ id: String(selectedCollection.id), entityId: String(selectedCollection.id), name: selectedCollection.name }]
+                    : undefined;
+                const albumArtist = known?.artistDisplay || (fromArtist ? selectedCollection.name : '');
+                handlePushCollection({
+                    source: 'local',
+                    id,
+                    name: known?.title || albumName || track?.album?.name || t('localMusic.unknownAlbum'),
+                    type: 'album',
+                    ...(albumArtist ? { description: albumArtist, albumArtist } : {}),
+                    ...(known && known.releaseYear !== null ? { albumYear: known.releaseYear } : {}),
+                    ...(known ? { trackCount: known.trackCount } : {}),
+                    songIds: [],
+                    ...(fromArtist ? { artists: fromArtist } : {}),
+                });
+                return;
+            }
             const catalogIndex = buildLocalCatalogIndex(localLibraryCatalog);
             const link = resolveLocalCatalogLink(localLibraryCatalog, surfaceProps.localSongs, {
                 kind: 'album',
@@ -520,7 +637,7 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
                 songIds: albumSongs.map(song => song.id),
             });
         }
-    }, [handlePushCollection, surfaceProps.localSongs, localLibraryCatalog, selectedCollection, showCatalogUnavailable]);
+    }, [handlePushCollection, surfaceProps.localSongs, localLibraryCatalog, selectedCollection, showCatalogUnavailable, t]);
 
     const handlePushArtistCollection = useCallback(async (
         artistId: number | string,
@@ -570,6 +687,23 @@ const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
                 id: String(artistId),
                 name: artistName,
                 type: 'artist',
+            });
+            return;
+        }
+
+        if (isLyrionLibraryActive()) {
+            // F4-B: real Rust artist id; the artist page loads via the bridge
+            // (`library_get_artist` + `library_get_artist_tracks`).
+            const id = toEntityId(artistId);
+            if (!id) return;
+            const known = findLyrionArtist(id);
+            handlePushCollection({
+                source: 'local',
+                id,
+                name: known?.name || artistName,
+                type: 'artist',
+                ...(known ? { trackCount: known.trackCount, albumCount: known.albumCount } : {}),
+                songIds: [],
             });
             return;
         }

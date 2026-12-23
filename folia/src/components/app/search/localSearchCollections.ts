@@ -11,6 +11,7 @@ import { localCollectionCovers } from '../../../library/core/collection/cover/lo
 import { getLocalCoverAssetUrl } from '../../../services/localCoverAssetUrl';
 import { buildLocalLibraryIndex, followEntityRedirect } from '../../../utils/localLibraryIndex';
 import { createLocalGridViewCollection } from '../home/gridViewCollectionAdapters';
+import { getLyrionLibrarySnapshot, isLyrionLibraryActive } from '../../../services/lyrionLibraryBridge';
 
 // src/components/app/search/localSearchCollections.ts
 // 搜索页「本地」来源的专辑、歌单从哪来：专辑与首页本地页签同一套分组（buildLocalHomeGroups），歌单是 Folia 的聚合歌单
@@ -78,11 +79,13 @@ export const createLocalSearchCollectionsReader = ({
             playlistGroups ??= buildFoliaHomeGroups(localPlaylists, localSongs, t, getLocalCoverAssetUrl);
             return applyLocalCollectionCoverOverrides(playlistGroups, overrides).map(createLocalGridViewCollection);
         }
+        const lyrionSnapshot = isLyrionLibraryActive() ? getLyrionLibrarySnapshot() : null;
         groups ??= buildLocalHomeGroups(
             localSongs,
             t,
             catalogReady ? { entities: catalog.entities, assignments: catalog.assignments } : undefined,
             getLocalCoverAssetUrl,
+            lyrionSnapshot ? { albums: lyrionSnapshot.albums, artists: lyrionSnapshot.artists } : undefined,
         );
         if (albums?.overrides !== overrides) {
             if (catalogReady) songArtists ??= buildSongArtists(catalog);

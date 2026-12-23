@@ -80,7 +80,7 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
       "providers_list",
     ],
     foliaArea: "Library suites / collection pages / search",
-    notes: "F1-B: read-only libraryAdapter + TrackSummary→FoliaSong mapping; Folia UI wiring is F4. F4-A: library_list_tracks pagination (listAllTracks) feeds Folia's original local-library UI via lyrionLibraryRuntime; album/artist pages, scan and playlists remain later phases.",
+    notes: "F1-B: read-only libraryAdapter + TrackSummary→FoliaSong mapping; Folia UI wiring is F4. F4-A: library_list_tracks pagination (listAllTracks) feeds Folia's original local-library UI via lyrionLibraryRuntime. F4-B: real local albums/artists (listAllAlbums/listAllArtists), album detail+tracks (getAlbum/getAllAlbumTracks) and artist detail+tracks (getArtist/getAllArtistTracks) feed Folia's original album/artist pages; mapping never fabricates entity ids from names. Scan, playlists and writes remain later phases.",
   },
   {
     id: "settings.read",

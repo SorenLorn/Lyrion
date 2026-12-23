@@ -8,6 +8,9 @@ import { createPlayerAdapter, type PlayerAdapter } from "./playerAdapter";
 import {
   LYRION_LOCAL_TRACK_QUERY,
   createLibraryAdapter,
+  mapAlbumToFoliaAlbum,
+  mapArtistToFoliaArtist,
+  mapTrackToFoliaSong,
   mapTracksToFoliaLocalSongs,
   type FoliaLocalSong,
 } from "./libraryAdapter";
@@ -186,5 +189,225 @@ describe("F4-A library chain (IPC → adapter → Folia local songs → F3 play)
     ]);
     // The adapter projection after the command keeps the F3 state in sync.
     await waitFor(() => expect(player.getSnapshot().trackId).toBe("lyr-track-2"));
+  });
+});
+
+function AlbumArtistTracksHarness({
+  bridge,
+  player,
+  kind,
+  id,
+  onQueueCall,
+}: {
+  bridge: IpcBridge;
+  player: PlayerAdapter;
+  kind: "album" | "artist";
+  id: string;
+  onQueueCall: (ids: string[], startIndex: number) => void;
+}) {
+  const [songs, setSongs] = useState<FoliaLocalSong[]>([]);
+  const [title, setTitle] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const adapter = createLibraryAdapter(bridge);
+    const load = async () => {
+      try {
+        if (kind === "album") {
+          const [detail, tracks] = await Promise.all([
+            adapter.getAlbum(id),
+            adapter.getAllAlbumTracks(id),
+          ]);
+          setTitle(mapAlbumToFoliaAlbum(detail).title);
+          setSongs(mapTracksToFoliaLocalSongs(tracks.items));
+        } else {
+          const [detail, tracks] = await Promise.all([
+            adapter.getArtist(id),
+            adapter.getAllArtistTracks(id),
+          ]);
+          setTitle(mapArtistToFoliaArtist(detail).name);
+          setSongs(mapTracksToFoliaLocalSongs(tracks.items));
+        }
+      } catch (failure: unknown) {
+        setError(failure instanceof Error ? failure.message : "load failed");
+      }
+    };
+    void load();
+  }, [bridge, id, kind]);
+
+  const playAt = async (index: number) => {
+    const song = songs[index];
+    if (!song) return;
+    const ids = songs.map((item) => item.id);
+    await player.setQueue(ids, null, index, true);
+    onQueueCall(ids, index);
+  };
+
+  if (error) return <p role="alert">{error}</p>;
+  return (
+    <section>
+      <h2>{title}</h2>
+      <ul>
+        {songs.map((song, index) => (
+          <li key={song.id}>
+            <button type="button" onClick={() => void playAt(index)}>
+              {`${song.title} — ${song.importedMetadata.artistNames.join(", ")}`}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+describe("F4-B album/artist chain (IPC → adapter → Folia tracks → F3 play)", () => {
+  it("loads album detail and tracks, preserving real album and track ids, then plays through F3", async () => {
+    const base = makeMockIpc();
+    const calls: string[] = [];
+    const queueCalls: Array<{ ids: string[]; startIndex: number }> = [];
+    const bridge: IpcBridge = {
+      ...base,
+      libraryGetAlbum: async (albumId) => {
+        calls.push(`library_get_album:${albumId}`);
+        return {
+          id: "album-real-1",
+          providerId: "local",
+          title: "Album Real One",
+          artistDisplay: "Artist One",
+          releaseYear: 2025,
+          trackCount: 2,
+          coverKey: null,
+          isLocal: true,
+          genres: ["Jazz"],
+          durationMs: 11000,
+        };
+      },
+      libraryGetAlbumTracks: async (albumId, offset) => {
+        calls.push(`library_get_album_tracks:${albumId}:${offset ?? 0}`);
+        return {
+          items: offset ? [secondTrack] : [baseTrack],
+          offset: offset ?? 0,
+          limit: 1,
+          hasMore: !offset,
+          total: 2,
+        };
+      },
+      playerGetState: async () => ({
+        playback: makePlaybackSnapshot({
+          status: "playing",
+          trackId: secondTrack.id,
+          positionMs: 0,
+          durationMs: 4000,
+          epoch: 1,
+          revision: 1,
+          atUnixMs: 1000,
+          requestId: 1,
+        }),
+        queue: makeQueueSnapshot({ revision: 1, currentIndex: 1, items: [baseTrack, secondTrack] }),
+      }),
+      playerGetQueue: async () => makeQueueSnapshot({ revision: 1, currentIndex: 1, items: [baseTrack, secondTrack] }),
+      playerSetQueue: async (trackIds) => {
+        queueCalls.push({ ids: [...trackIds], startIndex: 1 });
+        return {
+          playback: makePlaybackSnapshot({ status: "playing", trackId: secondTrack.id }),
+          queue: makeQueueSnapshot({ revision: 1, currentIndex: 1, items: [baseTrack, secondTrack] }),
+        };
+      },
+    };
+    const player = createPlayerAdapter(bridge);
+    const mapped = mapTrackToFoliaSong(baseTrack);
+    expect(mapped.album.id).toBe("album-1");
+    expect(mapped.id).toBe("lyr-track-1");
+
+    render(
+      <AlbumArtistTracksHarness
+        bridge={bridge}
+        player={player}
+        kind="album"
+        id="album-real-1"
+        onQueueCall={(ids, index) => queueCalls.push({ ids, startIndex: index })}
+      />,
+    );
+
+    const secondRow = await screen.findByRole("button", { name: "Song Two — Artist One" });
+    fireEvent.click(secondRow);
+
+    await waitFor(() => expect(queueCalls.length).toBeGreaterThan(0));
+    expect(queueCalls[queueCalls.length - 1]).toEqual({
+      ids: ["lyr-track-1", "lyr-track-2"],
+      startIndex: 1,
+    });
+    expect(calls).toEqual([
+      "library_get_album:album-real-1",
+      "library_get_album_tracks:album-real-1:0",
+      "library_get_album_tracks:album-real-1:1",
+    ]);
+  });
+
+  it("loads artist detail and tracks, preserving real artist and track ids, then plays through F3", async () => {
+    const base = makeMockIpc();
+    const calls: string[] = [];
+    const queueCalls: Array<{ ids: string[]; startIndex: number }> = [];
+    const bridge: IpcBridge = {
+      ...base,
+      libraryGetArtist: async (artistId) => {
+        calls.push(`library_get_artist:${artistId}`);
+        return {
+          id: "artist-real-1",
+          providerId: "local",
+          name: "Artist Real One",
+          albumCount: 1,
+          trackCount: 2,
+          isLocal: true,
+        };
+      },
+      libraryGetArtistTracks: async (artistId, offset) => {
+        calls.push(`library_get_artist_tracks:${artistId}:${offset ?? 0}`);
+        return {
+          items: offset ? [secondTrack] : [baseTrack],
+          offset: offset ?? 0,
+          limit: 1,
+          hasMore: !offset,
+          total: 2,
+        };
+      },
+      playerGetState: async () => ({
+        playback: makePlaybackSnapshot({ status: "playing", trackId: baseTrack.id }),
+        queue: makeQueueSnapshot({ revision: 1, currentIndex: 0, items: [baseTrack, secondTrack] }),
+      }),
+      playerGetQueue: async () => makeQueueSnapshot({ revision: 1, currentIndex: 0, items: [baseTrack, secondTrack] }),
+      playerSetQueue: async (trackIds) => {
+        queueCalls.push({ ids: [...trackIds], startIndex: 0 });
+        return {
+          playback: makePlaybackSnapshot({ status: "playing", trackId: baseTrack.id }),
+          queue: makeQueueSnapshot({ revision: 1, currentIndex: 0, items: [baseTrack, secondTrack] }),
+        };
+      },
+    };
+    const player = createPlayerAdapter(bridge);
+
+    render(
+      <AlbumArtistTracksHarness
+        bridge={bridge}
+        player={player}
+        kind="artist"
+        id="artist-real-1"
+        onQueueCall={(ids, index) => queueCalls.push({ ids, startIndex: index })}
+      />,
+    );
+
+    const firstRow = await screen.findByRole("button", { name: "Song One — Artist One" });
+    fireEvent.click(firstRow);
+
+    await waitFor(() => expect(queueCalls.length).toBeGreaterThan(0));
+    expect(queueCalls[queueCalls.length - 1]).toEqual({
+      ids: ["lyr-track-1", "lyr-track-2"],
+      startIndex: 0,
+    });
+    expect(calls).toEqual([
+      "library_get_artist:artist-real-1",
+      "library_get_artist_tracks:artist-real-1:0",
+      "library_get_artist_tracks:artist-real-1:1",
+    ]);
   });
 });

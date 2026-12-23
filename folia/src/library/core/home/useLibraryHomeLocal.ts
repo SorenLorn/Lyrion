@@ -16,6 +16,7 @@ import {
 import { getLocalCoverAssetUrl } from '../../../services/localCoverAssetUrl';
 import { applyLocalCollectionCoverOverrides } from '../collection/cover/localCollectionCover';
 import { useLocalCollectionCoverUrls } from '../collection/cover/useLocalCollectionCoverUrls';
+import { isLyrionLibraryActive, useLyrionLibrarySnapshot } from '../../../services/lyrionLibraryBridge';
 
 // src/library/core/home/useLibraryHomeLocal.ts
 // 本地页签的模型：三组条目（core/home/localHomeModel，曲库实体用宿主那份 catalog）、三个 section 的文案与卡片、
@@ -50,12 +51,17 @@ export const useLibraryHomeLocal = ({
 }): LibraryHomeLocal => {
     const { t } = useTranslation();
     const { ready, entities, assignments } = catalog;
+    // F4-B: in Lyrion/Tauri mode the local home albums and artists are the real
+    // Rust lists, not Dexie catalog entities or tag-derived legacy groups.
+    const lyrionSnapshot = useLyrionLibrarySnapshot();
+    const lyrionActive = isLyrionLibraryActive();
     const builtGroups = useMemo(() => buildLocalHomeGroups(
         localSongs,
         t,
         ready ? { entities, assignments } : undefined,
         getLocalCoverAssetUrl,
-    ), [assignments, entities, localSongs, ready, t]);
+        lyrionActive ? { albums: lyrionSnapshot.albums, artists: lyrionSnapshot.artists } : undefined,
+    ), [assignments, entities, localSongs, lyrionActive, lyrionSnapshot.albums, lyrionSnapshot.artists, ready, t]);
     // 自定义封面盖在自动封面上：分组本身照旧按歌推出来，换封面不必重新分组。
     const coverOverrides = useLocalCollectionCoverUrls();
     const groups = useMemo(() => ({

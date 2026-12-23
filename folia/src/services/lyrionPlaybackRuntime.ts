@@ -19,6 +19,7 @@ import { usePlaybackStore } from '../stores/usePlaybackStore';
 import { getPlaybackSongKey } from '../utils/appPlaybackGuards';
 import { getLocalSongId } from './playbackAdapters';
 import { sayStatusResult } from '../stores/useStatusMessageStore';
+import { isLyrionTrackUnavailable } from './lyrionLibraryBridge';
 import {
   registerLyrionPlaybackRuntime,
   type LyrionOutputDeviceOption,
@@ -276,13 +277,24 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
     },
     playSong: (song, queue = [], options: LyrionPlaySongOptions = {}) =>
       runCommand(async () => {
+        const requestedId = trackIdOf(song);
+        if (!requestedId || isLyrionTrackUnavailable(requestedId)) {
+          throw new Error('Track is not playable in the Lyrion library');
+        }
+        // Rust player_set_queue rejects a queue containing a missing/unavailable
+        // track, so keep those visible in the UI but out of the playback queue.
+        const isPlayable = (candidate: SongResult): boolean => {
+          const id = trackIdOf(candidate);
+          return id !== null && !isLyrionTrackUnavailable(id);
+        };
         const live = usePlaybackStore.getState();
         const requestedKey = getPlaybackSongKey(song);
+        const givenQueue = queue.filter(isPlayable);
         let candidates: SongResult[];
-        if (queue.length > 0) {
-          candidates = queue;
-        } else if (live.playQueue.some((candidate) => getPlaybackSongKey(candidate) === requestedKey)) {
-          candidates = live.playQueue;
+        if (givenQueue.length > 0) {
+          candidates = givenQueue;
+        } else if (live.playQueue.some((candidate) => isPlayable(candidate) && getPlaybackSongKey(candidate) === requestedKey)) {
+          candidates = live.playQueue.filter(isPlayable);
         } else {
           candidates = [song];
         }

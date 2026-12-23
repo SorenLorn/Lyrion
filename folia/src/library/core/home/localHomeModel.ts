@@ -45,11 +45,18 @@ const sortByName = <T extends { name: string }>(items: T[]) => (
 );
 
 /** 本地页签的三组条目（歌单已并进 Folia 聚合歌单，在首页的 Folia 组里，见 foliaHomeModel）。catalog（曲库实体）读好之前按歌曲的原始标签分专辑 / 歌手。 */
+export type LyrionLocalHomeLibrary = {
+    albums: readonly { id: string; title: string; artistDisplay: string; trackCount: number }[];
+    artists: readonly { id: string; name: string; trackCount: number }[];
+};
+
 export const buildLocalHomeGroups = (
     localSongs: LocalSong[],
     t: TFunction,
     catalog: { entities: LocalLibraryEntity[]; assignments: LocalLibraryAssignment[]; } | undefined,
     coverAssetUrl: LocalCoverAssetUrlResolver,
+    /** F4-B: when Lyrion owns the library, albums and artists come from its real DTOs instead of tag-derived legacy groups. */
+    lyrion?: LyrionLocalHomeLibrary,
 ) => {
     const getLocalCoverUrlOf = (songs: LocalSong[]) => getLocalCoverUrl(songs, coverAssetUrl);
     const folders: Record<string, LocalSong[]> = {};
@@ -97,6 +104,39 @@ export const buildLocalHomeGroups = (
             trackCount: localSongs.length,
             description: t('localMusic.folder'),
         });
+    }
+
+    // F4-B: Lyrion owns albums and artists. Group cards carry the real Rust ids
+    // (never tag-name or title derived keys); their detail pages load through
+    // the real album/artist IPC when opened.
+    if (lyrion) {
+        const albumList: LocalLibraryGroup[] = sortByName(lyrion.albums
+            .filter(album => album.id.trim().length > 0)
+            .map(album => ({
+                type: 'album' as const,
+                id: album.id,
+                name: album.title || t('localMusic.unknownAlbum'),
+                songs: [],
+                coverUrl: undefined,
+                trackCount: Math.max(0, Math.trunc(album.trackCount) || 0),
+                description: album.artistDisplay || t('localMusic.unknownArtist'),
+            })));
+        const artistList: LocalLibraryGroup[] = sortByName(lyrion.artists
+            .filter(artist => artist.id.trim().length > 0)
+            .map(artist => ({
+                type: 'artist' as const,
+                id: artist.id,
+                name: artist.name || t('localMusic.unknownArtist'),
+                songs: [],
+                coverUrl: undefined,
+                trackCount: Math.max(0, Math.trunc(artist.trackCount) || 0),
+                description: t('localMusic.artists'),
+            })));
+        return {
+            folders: folderList,
+            albums: albumList,
+            artists: artistList,
+        };
     }
 
     const legacyAlbumList: LocalLibraryGroup[] = sortByName(Object.entries(albums).map(([key, songs]) => {

@@ -32,9 +32,11 @@ describe("library adapter mapping", () => {
     expect(mapTrackToFoliaSong(track)).toEqual({
       id: "track-1",
       name: "Mock Song",
+      // TrackSummary has no artist ids: names stay for display, ids stay empty
+      // (never fabricated from names).
       artists: [
-        { id: "artist-name:Folia Dev", name: "Folia Dev" },
-        { id: "artist-name:Guest", name: "Guest" },
+        { id: "", name: "Folia Dev" },
+        { id: "", name: "Guest" },
       ],
       album: { id: "album-1", name: "Mock Album" },
       durationMs: 5000,
@@ -52,8 +54,8 @@ describe("library adapter mapping", () => {
       durationMs: null,
     };
     expect(mapTrackToFoliaSong(sparse)).toMatchObject({
-      artists: [{ id: "artist-name:Unknown Artist", name: "Unknown Artist" }],
-      album: { id: "album-title:", name: "" },
+      artists: [{ id: "", name: "Unknown Artist" }],
+      album: { id: "", name: "" },
       durationMs: 0,
     });
   });

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { SongResult } from '../../../../types';
 import type { MediaId } from '../../../../types/onlineMusic';
 import type { LibraryCollectionDescriptor } from '../collection.contract';
-import type { CollectionResource } from '../../shared/resource.contract';
+import type { CollectionDetail, CollectionLoadError, CollectionResource } from '../../shared/resource.contract';
 import { collectionResourceRegistry } from './collectionResourceRegistry.service';
 import { createCollectionResource, resolveCollectionResourceKey } from './createCollectionResource.service';
 import { createStaticCollectionResource } from './staticCollectionResource.service';
@@ -18,6 +18,10 @@ type UseCollectionResourceParams = {
     localTracks?: SongResult[];
     /** 本地集合的曲目还在读（Folia 歌单的条目）：资源先是加载中，不是「就绪的空集合」。 */
     localTracksLoading?: boolean;
+    /** F4-B: Tauri local album detail (real Rust album fields) folded over the descriptor. */
+    localDetail?: CollectionDetail | null;
+    /** F4-B: Tauri local album load failure, shown as the original collection error state. */
+    localError?: CollectionLoadError | null;
 };
 
 export const useCollectionResource = ({
@@ -25,6 +29,8 @@ export const useCollectionResource = ({
     currentUserId,
     localTracks,
     localTracksLoading = false,
+    localDetail = null,
+    localError = null,
 }: UseCollectionResourceParams): CollectionResource | null => {
     const key = descriptor ? resolveCollectionResourceKey(descriptor, currentUserId) : null;
     const isLocal = descriptor?.source === 'local';
@@ -33,11 +39,18 @@ export const useCollectionResource = ({
 
     const resource = useMemo(() => {
         if (!descriptor || !key) return null;
-        if (isLocal) return createStaticCollectionResource(key, localTracks ?? [], localTracksLoading ? 'loading' : 'ready');
+        if (isLocal) {
+            return createStaticCollectionResource(
+                key,
+                localTracks ?? [],
+                localTracksLoading ? 'loading' : (localError ? 'error' : 'ready'),
+                { detail: localDetail, error: localError },
+            );
+        }
         return collectionResourceRegistry.peekOrCreate(key, descriptor, () => createCollectionResource(key, descriptor));
         // descriptor 本身不进依赖：同一个 key 下的描述变化由 ensure 处理（按版本决定是否重新加载）。
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [key, isLocal, localTracks, localTracksLoading, peekEpoch]);
+    }, [key, isLocal, localTracks, localTracksLoading, localDetail, localError, peekEpoch]);
 
     useEffect(() => {
         if (!resource || resource.kind === 'static') return;

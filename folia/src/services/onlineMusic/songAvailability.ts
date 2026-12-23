@@ -4,6 +4,7 @@ import i18n from '../../i18n/config';
 import { getOnlineMusicProviderForSong } from './providerRegistry';
 import { isSourceEnabled } from './sourceReadiness';
 import { getPlaybackSourceRef } from '../../utils/appPlaybackGuards';
+import { isLyrionTrackUnavailable } from '../lyrionLibraryBridge';
 
 // src/services/onlineMusic/songAvailability.ts
 
@@ -12,7 +13,16 @@ const UNKNOWN: ProviderSongAvailability = { state: 'unknown' };
 
 // Resolves provider-owned availability without exposing provider-specific fields to UI code.
 export const getSongAvailability = (song: SongResult): ProviderSongAvailability => {
-    if (getPlaybackSourceRef(song).kind !== 'online') return PLAYABLE;
+    const sourceRef = getPlaybackSourceRef(song);
+    if (sourceRef.kind !== 'online') {
+        // F4-B: Lyrion local tracks whose Rust availability is not playable
+        // (e.g. `missing`) stay in the album/artist list but are shown as
+        // unavailable and excluded from Folia's playable queues.
+        if (sourceRef.kind === 'local' && isLyrionTrackUnavailable(song)) {
+            return { state: 'unavailable' };
+        }
+        return PLAYABLE;
+    }
 
     const provider = getOnlineMusicProviderForSong(song);
     return provider?.playback?.getAvailability?.(song) || UNKNOWN;

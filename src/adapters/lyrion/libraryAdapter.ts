@@ -76,6 +76,30 @@ export interface FoliaLocalSong {
   discNumber?: number;
 }
 
+/** Structural projection of Rust `AlbumSummary` / `AlbumDetail` for Folia. */
+export interface FoliaAlbum {
+  id: string;
+  providerId: string | null;
+  title: string;
+  artistDisplay: string;
+  releaseYear: number | null;
+  trackCount: number;
+  coverKey: string | null;
+  isLocal: boolean;
+  genres: string[];
+  durationMs: number | null;
+}
+
+/** Structural projection of Rust `ArtistSummary` / `ArtistDetail` for Folia. */
+export interface FoliaArtist {
+  id: string;
+  providerId: string | null;
+  name: string;
+  albumCount: number;
+  trackCount: number;
+  isLocal: boolean;
+}
+
 export interface TrackCollectionResult {
   items: TrackSummary[];
   total?: number;
@@ -84,8 +108,26 @@ export interface TrackCollectionResult {
   truncated: boolean;
 }
 
+export interface AlbumCollectionResult {
+  items: AlbumSummary[];
+  total?: number;
+  hasMore: boolean;
+  pagesLoaded: number;
+  truncated: boolean;
+}
+
+export interface ArtistCollectionResult {
+  items: ArtistSummary[];
+  total?: number;
+  hasMore: boolean;
+  pagesLoaded: number;
+  truncated: boolean;
+}
+
 export interface ListAllTracksOptions {
-  /** Hard cap on the number of pages requested. Defaults to 100 (10,000 rows at limit 100). */
+  /** Rows requested per page (clamped to 1..200). Defaults to the query limit or 100. */
+  pageSize?: number;
+  /** Hard cap on the number of pages requested. Defaults to 100. */
   maxPages?: number;
 }
 
@@ -100,13 +142,17 @@ export interface LibraryAdapter {
    */
   listAllTracks(query?: TrackQuery, options?: ListAllTracksOptions): Promise<TrackCollectionResult>;
   listFoliaSongs(query: TrackQuery): Promise<Page<FoliaSong>>;
+  listAllAlbums(query?: AlbumQuery, options?: ListAllTracksOptions): Promise<AlbumCollectionResult>;
+  listAllArtists(query?: ArtistQuery, options?: ListAllTracksOptions): Promise<ArtistCollectionResult>;
   getTrack(id: Id): Promise<TrackDetail>;
   listAlbums(query: AlbumQuery): Promise<Page<AlbumSummary>>;
   getAlbum(id: Id): Promise<AlbumDetail>;
   listArtists(query: ArtistQuery): Promise<Page<ArtistSummary>>;
   getArtist(id: Id): Promise<ArtistDetail>;
   getAlbumTracks(albumId: Id, offset?: number, limit?: number): Promise<Page<TrackSummary>>;
+  getAllAlbumTracks(albumId: Id, options?: ListAllTracksOptions): Promise<TrackCollectionResult>;
   getArtistTracks(artistId: Id, offset?: number, limit?: number): Promise<Page<TrackSummary>>;
+  getAllArtistTracks(artistId: Id, options?: ListAllTracksOptions): Promise<TrackCollectionResult>;
   listPlaylists(): Promise<PlaylistSummary[]>;
   getPlaylist(id: Id): Promise<PlaylistDetail>;
   getPlaylistTracks(playlistId: Id, offset?: number, limit?: number): Promise<Page<PlaylistTrackItem>>;
@@ -118,6 +164,20 @@ export const LYRION_LOCAL_TRACK_QUERY: TrackQuery = {
   providerId: "local",
   availability: "playable",
   sort: "title",
+  limit: 200,
+};
+
+/** Query used for Folia's local albums overview: real local provider albums. */
+export const LYRION_LOCAL_ALBUM_QUERY: AlbumQuery = {
+  providerId: "local",
+  sort: "title",
+  limit: 200,
+};
+
+/** Query used for Folia's local artists overview: real local provider artists. */
+export const LYRION_LOCAL_ARTIST_QUERY: ArtistQuery = {
+  providerId: "local",
+  sort: "name",
   limit: 200,
 };
 
@@ -135,6 +195,11 @@ function asFiniteNonNegative(value: unknown): number | null {
 
 function asPositiveInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function asNonNegativeInteger(value: unknown): number {
+  const numeric = asFiniteNonNegative(value);
+  return numeric === null ? 0 : Math.trunc(numeric);
 }
 
 function normalizeArtistNames(track: TrackSummary | null | undefined): string[] {
@@ -158,33 +223,35 @@ function clampInteger(value: unknown, min: number, max: number, fallback: number
  * Invalid page payloads are surfaced as an error instead of being turned into
  * an empty library (which would silently hide a backend contract failure).
  */
-function invalidPageError(): never {
+function invalidPageError(message: string): never {
   throw {
     code: "INTERNAL",
-    message: "Invalid library_list_tracks response",
+    message,
     retryable: false,
   };
 }
 
-interface SanitizedTrackPage {
-  page: Page<TrackSummary>;
+interface SanitizedPage<T> {
+  page: Page<T>;
   /** Number of rows the backend returned, before dropping rows with an unusable id. */
   rawCount: number;
 }
 
-function sanitizeTrackPage(
-  raw: Page<TrackSummary> | null | undefined,
+function sanitizeEntityPage<T extends { id?: unknown }>(
+  raw: Page<T> | null | undefined,
   requestedOffset: number,
   requestedLimit: number,
-): SanitizedTrackPage {
+  invalidMessage: string,
+): SanitizedPage<T> {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.items)) {
-    invalidPageError();
+    invalidPageError(invalidMessage);
   }
   const rawItems = raw.items;
-  const items = rawItems.filter(
-    (row): row is TrackSummary =>
-      Boolean(row) && typeof row.id === "string" && row.id.trim().length > 0,
-  );
+  const items = rawItems.filter((row): row is T => {
+    if (!row || typeof row !== "object") return false;
+    const id = (row as { id?: unknown }).id;
+    return typeof id === "string" && id.trim().length > 0;
+  });
   const offset = asFiniteNonNegative(raw.offset) ?? requestedOffset;
   const limit = asFiniteNonNegative(raw.limit) ?? requestedLimit;
   const total = asFiniteNonNegative(raw.total);
@@ -202,11 +269,22 @@ function sanitizeTrackPage(
   };
 }
 
+function sanitizeTrackPage(
+  raw: Page<TrackSummary> | null | undefined,
+  requestedOffset: number,
+  requestedLimit: number,
+): SanitizedPage<TrackSummary> {
+  return sanitizeEntityPage(raw, requestedOffset, requestedLimit, "Invalid library_list_tracks response");
+}
+
 export function mapTrackToFoliaSong(track: TrackSummary): FoliaSong {
   const id = typeof track?.id === "string" ? track.id : "";
   const artistNames = normalizeArtistNames(track);
+  // TrackSummary carries artist names only (no artist ids). Keep the names for
+  // display but leave the id empty so Folia never treats a name-derived key as
+  // a real artist entity id. Real ids are loaded from library_get_artist.
   const artists: FoliaSongArtist[] = artistNames.map((name) => ({
-    id: `artist-name:${name}`,
+    id: "",
     name,
   }));
   const albumTitle = typeof track?.albumTitle === "string" ? track.albumTitle : null;
@@ -217,7 +295,9 @@ export function mapTrackToFoliaSong(track: TrackSummary): FoliaSong {
     name: normalizeTrackTitle(track),
     artists,
     album: {
-      id: albumId ?? `album-title:${albumTitle ?? ""}`,
+      // Only the real Rust album id is used as an entity id; no title-based
+      // placeholder is invented when the track has no album.
+      id: albumId ?? "",
       name: albumTitle ?? "",
     },
     durationMs,
@@ -291,6 +371,42 @@ export function mapTracksToFoliaLocalSongs(tracks: readonly TrackSummary[]): Fol
   return songs;
 }
 
+/** Maps a Rust `AlbumSummary` / `AlbumDetail` to the Folia album projection, preserving its real id. */
+export function mapAlbumToFoliaAlbum(album: AlbumSummary | AlbumDetail): FoliaAlbum {
+  const detail = album as Partial<AlbumDetail>;
+  const releaseYear =
+    typeof album?.releaseYear === "number" && Number.isFinite(album.releaseYear)
+      ? Math.trunc(album.releaseYear)
+      : null;
+  const genres = Array.isArray(detail.genres)
+    ? detail.genres.filter((genre): genre is string => isNonEmptyString(genre))
+    : [];
+  return {
+    id: typeof album?.id === "string" ? album.id : "",
+    providerId: isNonEmptyString(album?.providerId) ? album.providerId : null,
+    title: typeof album?.title === "string" ? album.title : "",
+    artistDisplay: typeof album?.artistDisplay === "string" ? album.artistDisplay : "",
+    releaseYear,
+    trackCount: asNonNegativeInteger(album?.trackCount),
+    coverKey: isNonEmptyString(album?.coverKey) ? album.coverKey : null,
+    isLocal: Boolean(album?.isLocal),
+    genres,
+    durationMs: asFiniteNonNegative(detail.durationMs),
+  };
+}
+
+/** Maps a Rust `ArtistSummary` / `ArtistDetail` to the Folia artist projection, preserving its real id. */
+export function mapArtistToFoliaArtist(artist: ArtistSummary | ArtistDetail): FoliaArtist {
+  return {
+    id: typeof artist?.id === "string" ? artist.id : "",
+    providerId: isNonEmptyString(artist?.providerId) ? artist.providerId : null,
+    name: typeof artist?.name === "string" ? artist.name : "",
+    albumCount: asNonNegativeInteger(artist?.albumCount),
+    trackCount: asNonNegativeInteger(artist?.trackCount),
+    isLocal: Boolean(artist?.isLocal),
+  };
+}
+
 function normalizeCall<T>(operation: () => Promise<T>): Promise<T> {
   return Promise.resolve()
     .then(operation)
@@ -302,7 +418,7 @@ function normalizeCall<T>(operation: () => Promise<T>): Promise<T> {
 async function readTrackPage(
   bridge: IpcBridge,
   query: TrackQuery,
-): Promise<SanitizedTrackPage> {
+): Promise<SanitizedPage<TrackSummary>> {
   const offset = clampInteger(query.offset, 0, 1_000_000_000, 0);
   const limit = clampInteger(query.limit, 1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT);
   const raw = await normalizeCall(() =>
@@ -311,73 +427,192 @@ async function readTrackPage(
   return sanitizeTrackPage(raw, offset, limit);
 }
 
+async function readAlbumPage(
+  bridge: IpcBridge,
+  query: AlbumQuery,
+): Promise<SanitizedPage<AlbumSummary>> {
+  const offset = clampInteger(query.offset, 0, 1_000_000_000, 0);
+  const limit = clampInteger(query.limit, 1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT);
+  const raw = await normalizeCall(() =>
+    bridge.libraryListAlbums({ ...query, offset, limit }),
+  );
+  return sanitizeEntityPage(raw, offset, limit, "Invalid library_list_albums response");
+}
+
+async function readArtistPage(
+  bridge: IpcBridge,
+  query: ArtistQuery,
+): Promise<SanitizedPage<ArtistSummary>> {
+  const offset = clampInteger(query.offset, 0, 1_000_000_000, 0);
+  const limit = clampInteger(query.limit, 1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT);
+  const raw = await normalizeCall(() =>
+    bridge.libraryListArtists({ ...query, offset, limit }),
+  );
+  return sanitizeEntityPage(raw, offset, limit, "Invalid library_list_artists response");
+}
+
+async function readAlbumTrackPage(
+  bridge: IpcBridge,
+  albumId: Id,
+  offset: number,
+  limit: number,
+): Promise<SanitizedPage<TrackSummary>> {
+  const raw = await normalizeCall(() => bridge.libraryGetAlbumTracks(albumId, offset, limit));
+  return sanitizeEntityPage(raw, offset, limit, "Invalid library_get_album_tracks response");
+}
+
+async function readArtistTrackPage(
+  bridge: IpcBridge,
+  artistId: Id,
+  offset: number,
+  limit: number,
+): Promise<SanitizedPage<TrackSummary>> {
+  const raw = await normalizeCall(() => bridge.libraryGetArtistTracks(artistId, offset, limit));
+  return sanitizeEntityPage(raw, offset, limit, "Invalid library_get_artist_tracks response");
+}
+
+interface CollectPagesOptions {
+  pageSize: number;
+  startOffset: number;
+  maxPages: number;
+}
+
+async function collectPages<T extends { id: string }>(
+  readPage: (offset: number, limit: number) => Promise<SanitizedPage<T>>,
+  options: CollectPagesOptions,
+): Promise<{ items: T[]; total?: number; hasMore: boolean; pagesLoaded: number; truncated: boolean }> {
+  let offset = options.startOffset;
+  let pagesLoaded = 0;
+  let hasMore = false;
+  let truncated = false;
+  let total: number | undefined;
+  const seenIds = new Set<string>();
+  const items: T[] = [];
+
+  while (true) {
+    const { page, rawCount } = await readPage(offset, options.pageSize);
+    pagesLoaded += 1;
+    if (typeof page.total === "number") total = page.total;
+    for (const row of page.items) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      items.push(row);
+    }
+    hasMore = page.hasMore;
+    if (!hasMore) break;
+    if (rawCount === 0) {
+      // The backend claims more rows but returned none: stop instead of looping forever.
+      truncated = true;
+      break;
+    }
+    offset += rawCount;
+    if (pagesLoaded >= options.maxPages) {
+      truncated = true;
+      break;
+    }
+  }
+
+  return {
+    items,
+    ...(total !== undefined ? { total } : {}),
+    hasMore,
+    pagesLoaded,
+    truncated,
+  };
+}
+
 export function createLibraryAdapter(
   bridge: IpcBridge = ipc,
   options: ListAllTracksOptions = {},
 ): LibraryAdapter {
   const defaultMaxPages = clampInteger(options.maxPages, 1, 1000, DEFAULT_MAX_PAGES);
+  const defaultPageSize = options.pageSize;
+
   return {
     listRoots: () => normalizeCall(() => bridge.libraryListRoots()),
     listProviders: () => normalizeCall(() => bridge.providersList()),
     listTracks: async (query) => (await readTrackPage(bridge, query)).page,
-    listAllTracks: async (query = {}, callOptions = {}) => {
-      const pageSize = clampInteger(query.limit, 1, MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT);
-      const maxPages = clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages);
-      const requestedOffset = clampInteger(query.offset, 0, 1_000_000_000, 0);
-      let offset = requestedOffset;
-      let pagesLoaded = 0;
-      let hasMore = false;
-      let truncated = false;
-      let total: number | undefined;
-      const seenIds = new Set<string>();
-      const items: TrackSummary[] = [];
-
-      while (true) {
-        const { page, rawCount } = await readTrackPage(bridge, {
-          ...query,
-          offset,
-          limit: pageSize,
-        });
-        pagesLoaded += 1;
-        if (typeof page.total === "number") total = page.total;
-        for (const track of page.items) {
-          if (seenIds.has(track.id)) continue;
-          seenIds.add(track.id);
-          items.push(track);
-        }
-        hasMore = page.hasMore;
-        if (!hasMore) break;
-        if (rawCount === 0) {
-          // The backend claims more rows but returned none: stop instead of looping forever.
-          truncated = true;
-          break;
-        }
-        offset += rawCount;
-        if (pagesLoaded >= maxPages) {
-          truncated = true;
-          break;
-        }
-      }
-
-      return {
-        items,
-        ...(total !== undefined ? { total } : {}),
-        hasMore,
-        pagesLoaded,
-        truncated,
-      };
-    },
+    listAllTracks: (query = {}, callOptions = {}) =>
+      collectPages(
+        (offset, limit) => readTrackPage(bridge, { ...query, offset, limit }),
+        {
+          pageSize: clampInteger(
+            callOptions.pageSize ?? query.limit ?? defaultPageSize,
+            1,
+            MAX_PAGE_LIMIT,
+            DEFAULT_PAGE_LIMIT,
+          ),
+          startOffset: clampInteger(query.offset, 0, 1_000_000_000, 0),
+          maxPages: clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages),
+        },
+      ),
     listFoliaSongs: async (query) =>
       mapTrackPageToFoliaSongs((await readTrackPage(bridge, query)).page),
+    listAllAlbums: (query = {}, callOptions = {}) =>
+      collectPages(
+        (offset, limit) => readAlbumPage(bridge, { ...query, offset, limit }),
+        {
+          pageSize: clampInteger(
+            callOptions.pageSize ?? query.limit ?? defaultPageSize,
+            1,
+            MAX_PAGE_LIMIT,
+            DEFAULT_PAGE_LIMIT,
+          ),
+          startOffset: clampInteger(query.offset, 0, 1_000_000_000, 0),
+          maxPages: clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages),
+        },
+      ),
+    listAllArtists: (query = {}, callOptions = {}) =>
+      collectPages(
+        (offset, limit) => readArtistPage(bridge, { ...query, offset, limit }),
+        {
+          pageSize: clampInteger(
+            callOptions.pageSize ?? query.limit ?? defaultPageSize,
+            1,
+            MAX_PAGE_LIMIT,
+            DEFAULT_PAGE_LIMIT,
+          ),
+          startOffset: clampInteger(query.offset, 0, 1_000_000_000, 0),
+          maxPages: clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages),
+        },
+      ),
     getTrack: (id) => normalizeCall(() => bridge.libraryGetTrack(id)),
-    listAlbums: (query) => normalizeCall(() => bridge.libraryListAlbums(query)),
+    listAlbums: async (query) => (await readAlbumPage(bridge, query)).page,
     getAlbum: (id) => normalizeCall(() => bridge.libraryGetAlbum(id)),
-    listArtists: (query) => normalizeCall(() => bridge.libraryListArtists(query)),
+    listArtists: async (query) => (await readArtistPage(bridge, query)).page,
     getArtist: (id) => normalizeCall(() => bridge.libraryGetArtist(id)),
     getAlbumTracks: (albumId, offset, limit) =>
       normalizeCall(() => bridge.libraryGetAlbumTracks(albumId, offset, limit)),
+    getAllAlbumTracks: (albumId, callOptions = {}) =>
+      collectPages(
+        (offset, limit) => readAlbumTrackPage(bridge, albumId, offset, limit),
+        {
+          pageSize: clampInteger(
+            callOptions.pageSize ?? defaultPageSize,
+            1,
+            MAX_PAGE_LIMIT,
+            DEFAULT_PAGE_LIMIT,
+          ),
+          startOffset: 0,
+          maxPages: clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages),
+        },
+      ),
     getArtistTracks: (artistId, offset, limit) =>
       normalizeCall(() => bridge.libraryGetArtistTracks(artistId, offset, limit)),
+    getAllArtistTracks: (artistId, callOptions = {}) =>
+      collectPages(
+        (offset, limit) => readArtistTrackPage(bridge, artistId, offset, limit),
+        {
+          pageSize: clampInteger(
+            callOptions.pageSize ?? defaultPageSize,
+            1,
+            MAX_PAGE_LIMIT,
+            DEFAULT_PAGE_LIMIT,
+          ),
+          startOffset: 0,
+          maxPages: clampInteger(callOptions.maxPages, 1, 1000, defaultMaxPages),
+        },
+      ),
     listPlaylists: () => normalizeCall(() => bridge.libraryListPlaylists()),
     getPlaylist: (id) => normalizeCall(() => bridge.libraryGetPlaylist(id)),
     getPlaylistTracks: (playlistId, offset, limit) =>

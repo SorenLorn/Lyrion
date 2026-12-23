@@ -10,6 +10,7 @@ import type {
     LibraryArtistUpdateHint,
 } from './artist.contract';
 import type { LibraryCollectionDescriptor } from '../collection/collection.contract';
+import { isLyrionLibraryActive, loadLyrionArtist } from '../../../services/lyrionLibraryBridge';
 import {
     appendArtistAlbums,
     ARTIST_ALBUM_OFFSET_CAP,
@@ -187,8 +188,47 @@ export const createArtistResource = (
         }
     };
 
+    // F4-B: in Lyrion/Tauri mode the local artist is loaded from Rust's real
+    // artist id (`library_get_artist` + `library_get_artist_tracks`) instead of
+    // deriving from Dexie's catalog entity tables.
+    const loadLyrionLocal = async (ticket: number) => {
+        const artistId = localArtistEntityId(descriptor);
+        if (!artistId) {
+            if (isCurrent(ticket)) commit({ status: 'error', error: 'load-failed' });
+            return;
+        }
+        try {
+            const result = await loadLyrionArtist(artistId);
+            if (!isCurrent(ticket)) return;
+            const detail = result.detail;
+            commit({
+                status: 'ready',
+                detail: {
+                    id: detail.id,
+                    name: detail.name,
+                    description: deps.t('artistGrid.localArtist', { artistName: detail.name }),
+                    trackCount: detail.trackCount,
+                    albumCount: detail.albumCount,
+                },
+                topSongs: result.topSongs,
+                albums: result.albums,
+                albumSync: { state: 'none' },
+                error: null,
+            });
+        } catch (error) {
+            if (!isCurrent(ticket)) return;
+            report('[ArtistResource] Failed to load Lyrion artist', error);
+            commit({ status: 'error', error: 'load-failed' });
+        }
+    };
+
     // 本地歌手：catalog 就绪才派生；未就绪时保持 loading（不是空态）。读不出来的 catalog 不会再来：那时是读失败。
     const deriveLocal = (force = false) => {
+        if (isLyrionLibraryActive()) {
+            if (snapshot.status === 'idle') start();
+            return;
+        }
+
         if (!local || !local.catalog.ready) {
             derivedFrom = null;
             if (local?.catalog.failed) {
@@ -222,6 +262,10 @@ export const createArtistResource = (
         paused = false;
         commit({ ...EMPTY, status: 'loading' });
         if (source === 'local') {
+            if (isLyrionLibraryActive()) {
+                void loadLyrionLocal(ticket);
+                return;
+            }
             deriveLocal(true);
             return;
         }
@@ -243,8 +287,21 @@ export const createArtistResource = (
             descriptor = nextDescriptor;
             if (source === 'local') {
                 local = nextLocal;
+                if (!isLyrionLibraryActive()) {
+                    paused = false;
+                    deriveLocal();
+                    return;
+                }
+                if (snapshot.status === 'idle') {
+                    start();
+                    return;
+                }
+                if (!paused) return;
                 paused = false;
-                deriveLocal();
+                // 暂停时还在首屏加载：那次加载已经作废，从头来。
+                if (snapshot.status === 'loading' || snapshot.status === 'error') {
+                    start();
+                }
                 return;
             }
             if (snapshot.status === 'idle') {

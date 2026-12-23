@@ -1,22 +1,26 @@
 import type { LocalLibraryAssignment, LocalLibraryEntity, LocalLibraryEntityKind } from '../types/localLibrary';
 import Dexie from 'dexie';
 import { appDatabase } from './appDatabase';
+import { isLyrionLibraryActive } from './lyrionLibraryBridge';
 
 // src/services/localLibraryEntityRepository.ts
 // Exposes typed entity reads used by catalog transactions and local-library UI adapters.
+// F4-A: when the Lyrion library runtime owns the library, Dexie's entity tables
+// are not a library authority and read as empty.
 
-export const getLocalLibraryEntities = async (kind?: LocalLibraryEntityKind): Promise<LocalLibraryEntity[]> => (
-  kind
-    ? await appDatabase.local_library_entities.where('kind').equals(kind).toArray()
-    : await appDatabase.local_library_entities.toArray()
-);
+export const getLocalLibraryEntities = async (kind?: LocalLibraryEntityKind): Promise<LocalLibraryEntity[]> =>
+  isLyrionLibraryActive()
+    ? []
+    : kind
+      ? await appDatabase.local_library_entities.where('kind').equals(kind).toArray()
+      : await appDatabase.local_library_entities.toArray();
 
 export const getLocalLibraryAssignments = async (): Promise<LocalLibraryAssignment[]> => (
-  await appDatabase.local_library_assignments.toArray()
+  isLyrionLibraryActive() ? [] : await appDatabase.local_library_assignments.toArray()
 );
 
 export const getLocalLibraryAssignment = async (songId: string): Promise<LocalLibraryAssignment | undefined> => (
-  await appDatabase.local_library_assignments.get(songId)
+  isLyrionLibraryActive() ? undefined : await appDatabase.local_library_assignments.get(songId)
 );
 
 type LocalLibraryCatalogSnapshot = {
@@ -62,6 +66,7 @@ const readLocalLibraryCatalogSnapshot = (): Promise<LocalLibraryCatalogSnapshot>
  * 在 Dexie 事务里调用时不走缓存：事务内自己的写还没提交，缓存看不到。
  */
 export const getLocalLibraryCatalogSnapshot = async (): Promise<LocalLibraryCatalogSnapshot> => {
+  if (isLyrionLibraryActive()) return { entities: [], assignments: [] };
   if (Dexie.currentTransaction) return await readLocalLibraryCatalogSnapshot();
   if (cachedCatalogSnapshot) return await cachedCatalogSnapshot;
 
@@ -75,6 +80,7 @@ export const getLocalLibraryCatalogSnapshot = async (): Promise<LocalLibraryCata
 };
 
 export const resolveEntityRedirect = async (entityId: string): Promise<LocalLibraryEntity | undefined> => {
+  if (isLyrionLibraryActive()) return undefined;
   const visited = new Set<string>();
   let entity = await appDatabase.local_library_entities.get(entityId);
   while (entity?.mergedInto && !visited.has(entity.id)) {

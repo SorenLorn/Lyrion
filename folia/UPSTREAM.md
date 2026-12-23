@@ -50,7 +50,7 @@ This directory contains a vendored subset of the Folia Major frontend.
 | `folia/dev/sources/webSourcePlugin.mjs` | Requires `./builtinSources.cjs` instead of `../../electron/modSystem/builtinSources.cjs`, so no `electron/` tree is needed for the build. |
 | `folia/dev/sources/selection.mjs` | Same local `./builtinSources.cjs` require path. |
 | `folia/dev/sources/builtinSources.cjs` | Copied from upstream `electron/modSystem/builtinSources.cjs` (build-time built-in source metadata only). |
-| `folia/src/index.tsx` | F1-B: imports and calls `installLyrionFoliaBridge()` from Lyrion `src/adapters/lyrion/foliaBoot` at startup; no-op outside a Tauri webview. F3: installs `installLyrionPlaybackRuntime()` when the bridge is active so the Lyrion adapter drives Folia's playback view model and commands. |
+| `folia/src/index.tsx` | F1-B: imports and calls `installLyrionFoliaBridge()` from Lyrion `src/adapters/lyrion/foliaBoot` at startup; no-op outside a Tauri webview. F3: installs `installLyrionPlaybackRuntime()` when the bridge is active so the Lyrion adapter drives Folia's playback view model and commands. F4-A: also installs `installLyrionLibraryRuntime()` so Folia's local-library UI reads tracks from the Lyrion library adapter. |
 | `folia/src/components/modal/SettingsModal.tsx` | F1-B: `electron.getCacheDirectory?.()` optional chaining so the Lyrion facade (which intentionally does not expose a cache-directory API) does not throw when opening Settings. |
 | `folia/src/index.css` | F1-C.1: the two `Folia Noto Serif SC` `@font-face` rules now point at the vendored files in `public/fonts/` instead of the upstream `cdn.jsdmirror.cn` URLs (blocked by Tauri CSP `font-src 'self'`). Same files, same family/weights. |
 | `folia/public/fonts/*` | F1-C.1: new vendored `noto-serif-sc-chinese-simplified-{400,500}-normal.woff2` (the exact files the upstream CDN URL served, `@fontsource/noto-serif-sc` 5.2.9, SIL OFL-1.1) plus `noto-serif-sc-LICENSE.txt`. |
@@ -73,6 +73,17 @@ This directory contains a vendored subset of the Folia Major frontend.
 | `folia/src/components/modal/settings/pages/AudioOutputDeviceRow.tsx` | F3: skips the browser `selectAudioOutput` prompt in Tauri mode and calls the Lyrion device command directly. |
 | `folia/src/hooks/useLocalLibraryAutoScan.ts` | F3: skips Folia's File System Access folder watcher in Tauri mode (library scanning belongs to Rust/F4). |
 | `folia/src/utils/colorExtractor.ts` | F3: `img.crossOrigin = "anonymous"` (lowercase) for strict DOM typing in `typecheck:folia`; runtime value unchanged. |
+| `folia/src/components/app/playback/start/useLibraryPlaybackController.ts` | F4-A: in Tauri mode `loadLocalSongs` reports adapter library errors as a status message and `onRefreshLocalSongs` re-reads the Rust library with `force` instead of touching Dexie; browser mode unchanged. |
+| `folia/src/services/lyrionLibraryBridge.ts` | F4-A: new runtime registration/helper boundary for the Lyrion library adapter (`isLyrionLibraryActive`, snapshot/error hooks, load/get helpers); inert outside Tauri. |
+| `folia/src/services/lyrionLibraryRuntime.ts` | F4-A: new single-flight library runtime that loads every page of `library_list_tracks` from `libraryAdapter.listAllTracks`, maps Rust tracks through `mapTracksToFoliaLocalSongs` into Folia `LocalSong` records, and records loading/ready/error state. |
+| `folia/src/services/db.ts` | F4-A: in Tauri mode `getLocalSongs`/`getLocalSong` delegate to the Lyrion library runtime instead of Dexie's `local_music` table; browser mode unchanged. |
+| `folia/src/hooks/useLocalLibraryCatalog.ts` | F4-A: in Tauri mode skips Dexie's local-library entity catalog (reads nothing from IndexedDB) and returns a not-ready empty catalog so Folia groups Rust tracks by the album/artist metadata carried on each `LocalSong`. |
+| `folia/src/services/localLibraryEntityRepository.ts` | F4-A: entity/assignment/catalog reads return empty/undefined while the Lyrion library runtime is active so Dexie's entity tables are not a library authority. |
+| `folia/src/services/localLibraryDirectoryTree.ts` | F4-A: skips Dexie folder-scan snapshots in Tauri mode (folder scan is a later phase; Rust tracks use the virtual all-songs group). |
+| `folia/src/library/app/createLibraryHomePort.ts` | F4-A: in Tauri mode folder import is refused with the existing unsupported message (no Dexie writes) and refresh re-reads the Rust library. |
+| `folia/src/library/suites/bravais/BravaisHomeSources.tsx` | F4-A: shows the Lyrion library error in the local home wall hint/empty message when the library read fails. |
+| `folia/src/library/suites/grid/home/LocalGrid3DView.tsx` | F4-A: shows the Lyrion library error in the grid local empty/error state. |
+| `folia/src/library/suites/tui/LibraryTuiHomeLists.tsx` | F4-A: shows the Lyrion library error in the TUI local empty/error state. |
 
 All other imported files are intended to be byte-for-byte copies of the upstream checkout. `folia/LICENSE` and upstream copyright notices are preserved.
 

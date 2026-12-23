@@ -31,6 +31,7 @@ import BravaisHomeDirectory from './BravaisHomeDirectory';
 import { availableLocalTabLabel, localWallHint, onlineWallHint } from './bravaisEmptyWallHint';
 import { useBravaisHomeAccount } from './useBravaisHomeAccount';
 import { quickPriority } from './bravaisSeamQuickCells';
+import { useLyrionLibraryError } from '../../../services/lyrionLibraryBridge';
 
 // src/library/suites/bravais/BravaisHomeSources.tsx
 // bravais 首页三个来源的墙（设计稿 §10.5）：在线（账户歌单 / 电台 / 收藏专辑）、本地（文件夹 / 专辑 / 歌手
@@ -142,6 +143,10 @@ export const BravaisHomeLocal: React.FC<BravaisHomeSourceCommonProps & {
     const directoryTrees = useLocalDirectoryTrees(treesResource, localSongs);
     const local = useLibraryHomeLocal({ localSongs, catalog, activeRow });
     const { snapshot: actionState } = useLibraryHomeActions(homeActions);
+    const lyrionLibraryError = useLyrionLibraryError();
+    const lyrionErrorText = lyrionLibraryError
+        ? `${t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' })}: ${lyrionLibraryError.message}`
+        : null;
     const batchConfig = useLocalHomeBatchConfig({
         controller: directoryActions,
         selectionType: local.batchSelectionType,
@@ -161,7 +166,12 @@ export const BravaisHomeLocal: React.FC<BravaisHomeSourceCommonProps & {
     const isEmptyLibrary = directoryTrees.loaded && localSongs.length === 0 && directoryTrees.trees.length === 0;
     // 空曲库时墙面上写一段背景说明（从缝的「⋯」导入文件夹）。
     const canImportFolder = localActions.some(action => action.id === 'import-folder');
-    const wallHint = useMemo(() => (isEmptyLibrary ? localWallHint(canImportFolder, t) : undefined), [canImportFolder, isEmptyLibrary, t]);
+    const wallHint = useMemo(
+        () => (lyrionErrorText
+            ? { title: t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' }), body: lyrionLibraryError?.message }
+            : isEmptyLibrary ? localWallHint(canImportFolder, t) : undefined),
+        [canImportFolder, isEmptyLibrary, lyrionErrorText, lyrionLibraryError, t],
+    );
 
     useLibraryHomeListRegistration({
         enabled: !isEmptyLibrary,
@@ -234,7 +244,7 @@ export const BravaisHomeLocal: React.FC<BravaisHomeSourceCommonProps & {
             section={activeSection.key}
             items={isEmptyLibrary ? [] : activeSection.cards}
             isLoading={false}
-            emptyMessage={isEmptyLibrary ? t('localMusic.noLocalMusic') : activeSection.emptyMessage}
+            emptyMessage={lyrionErrorText && localSongs.length === 0 ? lyrionErrorText : isEmptyLibrary ? t('localMusic.noLocalMusic') : activeSection.emptyMessage}
             wallHint={wallHint}
             meta={meta}
             sections={isEmptyLibrary ? undefined : sections}

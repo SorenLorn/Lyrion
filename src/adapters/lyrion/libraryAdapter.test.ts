@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { TrackSummary } from "../../lib/types";
+import type { Page, TrackSummary } from "../../lib/types";
 import { makeMockIpc } from "../../test/mockIpc";
 import {
   createLibraryAdapter,
   mapTrackPageToFoliaSongs,
+  mapTrackToFoliaLocalSong,
   mapTrackToFoliaSong,
 } from "./libraryAdapter";
 
@@ -66,6 +67,236 @@ describe("library adapter mapping", () => {
       hasMore: true,
       total: 31,
     });
+  });
+});
+
+describe("F4-A local-song projection", () => {
+  it("maps a track to a local-song record that keeps the Rust track id", () => {
+    const mapped = mapTrackToFoliaLocalSong(track);
+    expect(mapped).toMatchObject({
+      id: "track-1",
+      title: "Mock Song",
+      duration: 5000,
+      importedMetadata: {
+        title: "Mock Song",
+        titleSource: "embedded",
+        artistNames: ["Folia Dev", "Guest"],
+        artistSource: "embedded",
+        albumName: "Mock Album",
+      },
+      trackNumber: 2,
+      discNumber: 1,
+    });
+    // The playback media id must stay the Rust track id (F3 plays through it).
+    expect(mapped?.id).toBe("track-1");
+  });
+
+  it("leaves file-only fields empty instead of inventing them", () => {
+    const mapped = mapTrackToFoliaLocalSong(track);
+    expect(mapped).toMatchObject({
+      fileName: "",
+      filePath: "",
+      fileSize: 0,
+      mimeType: "",
+    });
+  });
+
+  it("drops rows without a usable id instead of fabricating one", () => {
+    expect(mapTrackToFoliaLocalSong({ ...track, id: "" })).toBeNull();
+    expect(mapTrackToFoliaLocalSong({ ...track, id: "   " })).toBeNull();
+    expect(mapTrackToFoliaLocalSong(null as unknown as TrackSummary)).toBeNull();
+  });
+
+  it("omits track/disc numbers when the DTO carries null", () => {
+    const mapped = mapTrackToFoliaLocalSong({ ...track, trackNo: null, discNo: null });
+    expect(mapped).not.toHaveProperty("trackNumber");
+    expect(mapped).not.toHaveProperty("discNumber");
+  });
+});
+
+describe("F4-A listAllTracks pagination", () => {
+  it("walks every page until hasMore is false and reports the totals", async () => {
+    const base = makeMockIpc();
+    const pages: TrackSummary[][] = [
+      Array.from({ length: 3 }, (_, index) => ({ ...track, id: `p1-${index}` })),
+      Array.from({ length: 3 }, (_, index) => ({ ...track, id: `p2-${index}` })),
+      [{ ...track, id: "p3-last" }],
+    ];
+    const offsets: number[] = [];
+    const bridge = {
+      ...base,
+      libraryListTracks: async (query: { offset?: number; limit?: number }) => {
+        offsets.push(query.offset ?? 0);
+        const pageIndex = offsets.length - 1;
+        const items = pages[pageIndex] ?? [];
+        return {
+          items,
+          offset: query.offset ?? 0,
+          limit: query.limit ?? 100,
+          hasMore: pageIndex < pages.length - 1,
+          total: 7,
+        };
+      },
+    };
+    const adapter = createLibraryAdapter(bridge, { maxPages: 10 });
+    const result = await adapter.listAllTracks({ limit: 3 });
+    expect(result.items.map(item => item.id)).toEqual([
+      "p1-0", "p1-1", "p1-2", "p2-0", "p2-1", "p2-2", "p3-last",
+    ]);
+    expect(result.pagesLoaded).toBe(3);
+    expect(result.hasMore).toBe(false);
+    expect(result.truncated).toBe(false);
+    expect(result.total).toBe(7);
+    expect(offsets).toEqual([0, 3, 6]);
+  });
+
+  it("deduplicates rows that repeat across page boundaries", async () => {
+    const base = makeMockIpc();
+    let call = 0;
+    const bridge = {
+      ...base,
+      libraryListTracks: async (query: { offset?: number }) => {
+        call += 1;
+        return {
+          items: call === 1 ? [track, { ...track, id: "shared" }] : [{ ...track, id: "shared" }, { ...track, id: "tail" }],
+          offset: query.offset ?? 0,
+          limit: 2,
+          hasMore: call === 1,
+          total: 3,
+        };
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listAllTracks({ limit: 2 });
+    expect(result.items.map(item => item.id)).toEqual(["track-1", "shared", "tail"]);
+  });
+
+  it("stops at the page cap and marks the result truncated", async () => {
+    const base = makeMockIpc();
+    let calls = 0;
+    const bridge = {
+      ...base,
+      libraryListTracks: async (query: { offset?: number }) => {
+        calls += 1;
+        return {
+          items: [{ ...track, id: `row-${query.offset}` }],
+          offset: query.offset ?? 0,
+          limit: 1,
+          hasMore: true,
+        };
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listAllTracks({ limit: 1 }, { maxPages: 2 });
+    expect(calls).toBe(2);
+    expect(result.truncated).toBe(true);
+    expect(result.hasMore).toBe(true);
+  });
+
+  it("stops instead of looping when the backend promises more but returns an empty page", async () => {
+    const base = makeMockIpc();
+    let calls = 0;
+    const bridge = {
+      ...base,
+      libraryListTracks: async () => {
+        calls += 1;
+        return {
+          items: calls === 1 ? [track] : [],
+          offset: 0,
+          limit: 1,
+          hasMore: true,
+        };
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listAllTracks({ limit: 1 });
+    expect(calls).toBe(2);
+    expect(result.items).toHaveLength(1);
+    expect(result.truncated).toBe(true);
+  });
+
+  it("uses a default maxPages guard when none is given", async () => {
+    const base = makeMockIpc();
+    let calls = 0;
+    const bridge = {
+      ...base,
+      libraryListTracks: async (query: { offset?: number }) => {
+        calls += 1;
+        return {
+          items: [{ ...track, id: `row-${query.offset}` }],
+          offset: query.offset ?? 0,
+          limit: 1,
+          hasMore: true,
+        };
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listAllTracks({ limit: 1 });
+    expect(calls).toBe(100);
+    expect(result.truncated).toBe(true);
+  });
+});
+
+describe("F4-A error and contract handling", () => {
+  it("normalizes unknown rejections into the ApiError contract", async () => {
+    const base = makeMockIpc();
+    const bridge = {
+      ...base,
+      libraryListTracks: async () => {
+        throw "plain library failure";
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    await expect(adapter.listTracks({})).rejects.toMatchObject({
+      code: "INTERNAL",
+      message: "plain library failure",
+      retryable: false,
+    });
+    await expect(adapter.listAllTracks()).rejects.toMatchObject({ code: "INTERNAL" });
+  });
+
+  it("treats a malformed page payload as an error instead of an empty library", async () => {
+    const base = makeMockIpc();
+    const bridge = {
+      ...base,
+      libraryListTracks: async () => ({ items: "not-an-array" }) as unknown as Page<TrackSummary>,
+    };
+    const adapter = createLibraryAdapter(bridge);
+    await expect(adapter.listTracks({})).rejects.toMatchObject({
+      code: "INTERNAL",
+      message: "Invalid library_list_tracks response",
+    });
+  });
+
+  it("drops rows with an unusable id and keeps pagination intact", async () => {
+    const base = makeMockIpc();
+    const bridge = {
+      ...base,
+      libraryListTracks: async () => ({
+        items: [track, { ...track, id: "" }, null as unknown as TrackSummary],
+        offset: 0,
+        limit: 3,
+        hasMore: false,
+        total: 3,
+      }),
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listTracks({});
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]?.id).toBe("track-1");
+    expect(result.total).toBe(3);
+  });
+
+  it("keeps the backend offset/limit when the page omits them", async () => {
+    const base = makeMockIpc();
+    const bridge = {
+      ...base,
+      libraryListTracks: async () => ({ items: [track], hasMore: false }) as unknown as Page<TrackSummary>,
+    };
+    const adapter = createLibraryAdapter(bridge);
+    const result = await adapter.listTracks({ offset: 40, limit: 25 });
+    expect(result.offset).toBe(40);
+    expect(result.limit).toBe(25);
   });
 });
 

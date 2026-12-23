@@ -37,6 +37,11 @@ import {
   cancelLocalCoverAssetMigration,
   resetLocalCoverAssetRuntime,
 } from './localCoverAssetService';
+import {
+  getLyrionLocalSong,
+  isLyrionLibraryActive,
+  loadLyrionLibrarySongs,
+} from './lyrionLibraryBridge';
 
 // src/services/db.ts
 // Keeps the historical storage API stable while delegating every IndexedDB operation to Dexie repositories.
@@ -204,6 +209,15 @@ export const saveLocalSongs = async (songs: LocalSong[]): Promise<void> => {
 };
 
 export const getLocalSongs = async (): Promise<LocalSong[]> => {
+  if (isLyrionLibraryActive()) {
+    // F4-A: Rust / SQLite is the only library authority in Tauri mode.
+    try {
+      return await loadLyrionLibrarySongs();
+    } catch (error) {
+      console.error('Failed to get local songs', error);
+      return [];
+    }
+  }
   try {
     await ensureLocalLibraryInitialized();
     return await readLocalSongs();
@@ -219,6 +233,19 @@ export const getLocalSongs = async (): Promise<LocalSong[]> => {
  * 而这里只服务切歌、匹配写回这类「只关心一首」的热路径。读失败或记录不存在时返回 undefined。
  */
 export const getLocalSong = async (id: string): Promise<LocalSong | undefined> => {
+  if (isLyrionLibraryActive()) {
+    // F4-A: serve the song record from the adapter-backed cache; load once if
+    // the library has not been read yet (single-flight inside the runtime).
+    const cached = getLyrionLocalSong(id);
+    if (cached) return cached;
+    try {
+      const songs = await loadLyrionLibrarySongs();
+      return songs.find(song => song.id === id);
+    } catch (error) {
+      console.error('Failed to get local song', error);
+      return undefined;
+    }
+  }
   try {
     return await readLocalSong(id);
   } catch (error) {

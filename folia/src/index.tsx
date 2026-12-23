@@ -1,6 +1,7 @@
 import { Buffer } from 'buffer';
 import { installLyrionFoliaBridge } from '../../src/adapters/lyrion/foliaBoot';
 import { installLyrionPlaybackRuntime } from './services/lyrionPlaybackRuntime';
+import { installLyrionLibraryRuntime } from './services/lyrionLibraryRuntime';
 import { installGlobalVisualizerFrameRateLimiter } from './utils/frameRateLimiter';
 import { installConsoleLogCapture } from './utils/consoleLogBuffer';
 import { installDebugModule } from './services/debug/debugModule';
@@ -16,6 +17,9 @@ if (lyrionFoliaBridge) {
     // F3: drive Folia's playback view model and transport commands from the
     // Lyrion Rust player adapter instead of the browser <audio>/Web Audio path.
     installLyrionPlaybackRuntime(lyrionFoliaBridge);
+    // F4-A: feed Folia's original local-library UI from the Lyrion library
+    // adapter (Rust / SQLite authority) instead of Dexie's local_music table.
+    installLyrionLibraryRuntime(lyrionFoliaBridge);
 }
 // First, so the debug overlay's console tab has the startup lines too - they are where a failure
 // to reach a library or restore a session shows up.

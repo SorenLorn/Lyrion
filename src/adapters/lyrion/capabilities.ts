@@ -80,7 +80,7 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
       "providers_list",
     ],
     foliaArea: "Library suites / collection pages / search",
-    notes: "F1-B: read-only libraryAdapter + TrackSummary→FoliaSong mapping; Folia UI wiring is F4.",
+    notes: "F1-B: read-only libraryAdapter + TrackSummary→FoliaSong mapping; Folia UI wiring is F4. F4-A: library_list_tracks pagination (listAllTracks) feeds Folia's original local-library UI via lyrionLibraryRuntime; album/artist pages, scan and playlists remain later phases.",
   },
   {
     id: "settings.read",
@@ -117,7 +117,7 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
     status: "unsupported",
     lyrionInterfaces: ["library_list_roots"],
     foliaArea: "Local folder import / scan management",
-    notes: "No add/remove root or start/cancel scan IPC commands yet.",
+    notes: "No add/remove root or start/cancel scan IPC commands yet. F4-A blocks Folia's browser folder import in Tauri mode instead of writing Dexie.",
   },
   {
     id: "library.queue_edit",

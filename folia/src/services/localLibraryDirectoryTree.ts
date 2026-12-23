@@ -1,6 +1,7 @@
 import type { LocalLibrarySnapshot, LocalLibrarySnapshotNode, LocalSong } from '../types';
 import type { LibraryDirectoryNode } from '../library/core/directory/directory.contract';
 import { getDirHandles, getLocalLibrarySnapshot, getLocalSongs } from './db';
+import { isLyrionLibraryActive } from './lyrionLibraryBridge';
 
 // src/services/localLibraryDirectoryTree.ts
 
@@ -51,6 +52,9 @@ export const buildLocalLibraryDirectoryTrees = (
 };
 
 export const loadLocalLibraryDirectoryTrees = async (songs?: LocalSong[]): Promise<LibraryDirectoryNode[]> => {
+    // F4-A: folder import/scan snapshots live in Dexie and are not a library
+    // authority in Tauri mode; Rust tracks are shown as the virtual all-songs group.
+    if (isLyrionLibraryActive()) return [];
     const handles = await getDirHandles();
     const snapshots = (await Promise.all(
         Object.keys(handles).map(rootPath => getLocalLibrarySnapshot(rootPath)),

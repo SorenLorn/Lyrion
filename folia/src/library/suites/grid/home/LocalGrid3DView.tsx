@@ -15,6 +15,7 @@ import { resolveLocalHomeActions } from '../../../core/home/localHomeModel';
 import { useLibraryHomeLocal, useLocalDirectoryTrees, useLocalHomeBatchConfig } from '../../../core/home/useLibraryHomeLocal';
 import { useLibraryHomeActions } from '../../../core/home/useLibraryHomeActions';
 import { useLibraryHomeListRegistration } from '../../../core/home/useLibraryHomeSurfaceRegistration';
+import { useLyrionLibraryError } from '../../../../services/lyrionLibraryBridge';
 
 // src/library/suites/grid/home/LocalGrid3DView.tsx
 // Desktop-only local music Grid3D overview that opens GridView instead of legacy carousel details.
@@ -87,6 +88,10 @@ export const LocalGrid3DView: React.FC<LocalGrid3DViewProps> = ({
     const directoryTrees = useLocalDirectoryTrees(directoryTreesResource, localSongs);
     const local = useLibraryHomeLocal({ localSongs, catalog: localLibraryCatalog, activeRow });
     const { snapshot: actionState, importBusy } = useLibraryHomeActions(homeActions);
+    const lyrionLibraryError = useLyrionLibraryError();
+    const lyrionErrorText = lyrionLibraryError
+        ? `${t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' })}: ${lyrionLibraryError.message}`
+        : null;
 
     const [localFolderIndex, setLocalFolderIndex] = useDebouncedFocusSync(focusedFolderIndex, setFocusedFolderIndex);
     const [localAlbumIndex, setLocalAlbumIndex] = useDebouncedFocusSync(focusedAlbumIndex, setFocusedAlbumIndex);
@@ -169,7 +174,7 @@ export const LocalGrid3DView: React.FC<LocalGrid3DViewProps> = ({
         return (
             <div className="w-full h-full flex flex-col items-center justify-center gap-4 opacity-60">
                 <Music size={64} />
-                <p className="text-lg">{t('localMusic.noLocalMusic')}</p>
+                <p className="text-lg">{lyrionErrorText ?? t('localMusic.noLocalMusic')}</p>
                 <button
                     onClick={() => void homeActions.importFolder()}
                     disabled={importBusy}
@@ -198,7 +203,7 @@ export const LocalGrid3DView: React.FC<LocalGrid3DViewProps> = ({
             }}
             tabs={tabs}
             actions={actions}
-            emptyMessage={activeSection.emptyMessage}
+            emptyMessage={lyrionErrorText && localSongs.length === 0 ? lyrionErrorText : activeSection.emptyMessage}
             theme={theme}
             isDaylight={isDaylight}
             isInteractive={isInteractive}

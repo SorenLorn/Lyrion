@@ -90,6 +90,7 @@ import { currentTime } from '../../../../stores/motionSignals';
 import { resolveLocalSongLyrics } from '../../../../utils/lyrics/localSongLyrics';
 import { detectLyricFileIssues } from '../../../../utils/lyrics/lyricFileIssues';
 import { createLikePresses } from '../../../../utils/likePresses';
+import { getLyrionLibrarySnapshot, isLyrionLibraryActive, loadLyrionLibrarySongs } from '../../../../services/lyrionLibraryBridge';
 
 // src/components/app/playback/start/useLibraryPlaybackController.ts
 
@@ -255,6 +256,7 @@ export function useLibraryPlaybackController({
     const setStarredNavidromeSongIds = useLibraryStore(state => state.setStarredNavidromeSongIds);
 
     const [localSongs, setLocalSongs] = useState<LocalSong[]>([]);
+    const lyrionLibraryErrorRef = useRef<string | null>(null);
     // The records held now, for a listener that changes one field of them in place (below).
     const localSongsInMemoryRef = useRef<LocalSong[]>(localSongs);
     localSongsInMemoryRef.current = localSongs;
@@ -347,10 +349,27 @@ export function useLibraryPlaybackController({
         try {
             const songs = await getLocalSongs();
             setLocalSongs(songs);
+            if (isLyrionLibraryActive()) {
+                const snapshot = getLyrionLibrarySnapshot();
+                if (snapshot.status === 'error' && snapshot.error) {
+                    const signature = `${snapshot.error.code}:${snapshot.error.message}`;
+                    if (lyrionLibraryErrorRef.current !== signature) {
+                        lyrionLibraryErrorRef.current = signature;
+                        sayStatusResult({
+                            type: 'error',
+                            text: t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' }),
+                            note: snapshot.error.message,
+                            channel: 'playback-load',
+                        });
+                    }
+                } else {
+                    lyrionLibraryErrorRef.current = null;
+                }
+            }
         } catch (error) {
             console.error('Failed to load local songs:', error);
         }
-    }, []);
+    }, [t]);
 
     // 按 id 把给定的最新记录换进 localSongs，不重读整张 local_music 表。
     // 内容与状态里那条相同的记录不换（库里读回的总是新对象，只比引用会每次都换），没有实际替换时保持原数组：
@@ -432,6 +451,29 @@ export function useLibraryPlaybackController({
     }, [setLyrics]);
 
     const onRefreshLocalSongs = useCallback(async () => {
+        if (isLyrionLibraryActive()) {
+            // F4-A: refresh re-reads the Rust library (single-flight + forced);
+            // Dexie's local_music table is never consulted as authority.
+            try {
+                const songs = await loadLyrionLibrarySongs({ force: true });
+                setLocalSongs(songs);
+                const snapshot = getLyrionLibrarySnapshot();
+                if (snapshot.status === 'error' && snapshot.error) {
+                    lyrionLibraryErrorRef.current = `${snapshot.error.code}:${snapshot.error.message}`;
+                    sayStatusResult({
+                        type: 'error',
+                        text: t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' }),
+                        note: snapshot.error.message,
+                        channel: 'playback-load',
+                    });
+                } else {
+                    lyrionLibraryErrorRef.current = null;
+                }
+            } catch (error) {
+                console.error('[Lyrion] Failed to refresh local songs:', error);
+            }
+            return;
+        }
         const [songs, catalog] = await Promise.all([
             getLocalSongs(),
             getLocalLibraryCatalogSnapshot(),
@@ -460,7 +502,7 @@ export function useLibraryPlaybackController({
         if (!isLocalPlaybackSong(playingBefore) || !rebuiltPlaying) return;
         const record = songs.find(song => song.id === playingBefore.localRef.songId);
         if (record) await followPureMusicMark(playingBefore, rebuiltPlaying, record, () => true);
-    }, [followPureMusicMark, loadFoliaPlaylists, setCurrentSong, setIsLyricsLoading, setPlayQueue, shouldAutoPlayRef]);
+    }, [followPureMusicMark, loadFoliaPlaylists, setCurrentSong, setIsLyricsLoading, setPlayQueue, shouldAutoPlayRef, t]);
 
     // The playing song among the patched ones (its match window, a restore to the file's metadata, the background fill,
     // the library's match windows), or whichever local song plays when the library changed as a whole (a switch turned

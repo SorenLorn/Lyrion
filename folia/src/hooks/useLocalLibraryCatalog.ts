@@ -5,6 +5,7 @@ import { ensureLocalLibraryInitialized } from '../services/localLibraryCatalogSe
 import { getLocalLibraryAssignments, getLocalLibraryEntities } from '../services/localLibraryEntityRepository';
 import { getLocalAlbumCoverLookup } from '../library/core/collection/cover/localAlbumCovers.service';
 import { localCollectionCovers } from '../library/core/collection/cover/localCollectionCovers.service';
+import { isLyrionLibraryActive } from '../services/lyrionLibraryBridge';
 
 // src/hooks/useLocalLibraryCatalog.ts
 // Refreshes the lightweight entity catalog whenever the owning local-song list changes. The catalog also carries the
@@ -27,6 +28,11 @@ export interface LocalLibraryCatalogSnapshot {
 type CatalogRead = Omit<LocalLibraryCatalogSnapshot, 'reload' | 'albumCoverOf'> & { songs: readonly LocalSong[] };
 
 const readCatalog = async () => {
+  // F4-A: in Tauri the local library comes from the Lyrion adapter; Dexie's
+  // entity catalog is neither read nor treated as authority. Returning an
+  // empty, not-ready catalog makes Folia group the Rust tracks by the real
+  // album/artist metadata carried on each LocalSong.
+  if (isLyrionLibraryActive()) return { entities: [], assignments: [] };
   await ensureLocalLibraryInitialized();
   const [entities, assignments] = await Promise.all([
     getLocalLibraryEntities(),
@@ -55,12 +61,17 @@ export const useLocalLibraryCatalog = (localSongs: readonly LocalSong[]): LocalL
   }, []);
 
   const reload = useCallback(async () => {
+    if (isLyrionLibraryActive()) return;
     const songs = latestSongsRef.current;
     const read = await readCatalog();
     setCatalog({ ...read, ready: true, failed: false, songs });
   }, []);
 
   useEffect(() => {
+    if (isLyrionLibraryActive()) {
+      setCatalog({ entities: [], assignments: [], ready: false, failed: false, songs: localSongs });
+      return;
+    }
     let cancelled = false;
     void (async () => {
       const read = await readCatalog();

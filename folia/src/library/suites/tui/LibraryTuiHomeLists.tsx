@@ -22,6 +22,7 @@ import { useLibraryHomeLocal, useLocalDirectoryTrees, useLocalHomeBatchConfig } 
 import { useLibraryHomeNavidrome } from '../../core/home/navidrome/useLibraryHomeNavidrome';
 import { useLibraryHomeActions } from '../../core/home/useLibraryHomeActions';
 import { useLibraryHomeListRegistration } from '../../core/home/useLibraryHomeSurfaceRegistration';
+import { useLyrionLibraryError } from '../../../services/lyrionLibraryBridge';
 import LibraryTuiDirectory from './LibraryTuiDirectory';
 import LibraryTuiAccountList from './LibraryTuiAccountList';
 import type { LibraryTuiPromptRequest } from './LibraryTuiPrompt';
@@ -181,6 +182,10 @@ export const LibraryTuiLocalList: React.FC<LibraryTuiListCommonProps & {
     const directoryTrees = useLocalDirectoryTrees(treesResource, localSongs);
     const local = useLibraryHomeLocal({ localSongs, catalog, activeRow });
     const { snapshot: actionState, importBusy } = useLibraryHomeActions(homeActions);
+    const lyrionLibraryError = useLyrionLibraryError();
+    const lyrionErrorText = lyrionLibraryError
+        ? `${t('status.localLibraryLoadFailed', { defaultValue: '本地曲库加载失败' })}: ${lyrionLibraryError.message}`
+        : null;
     const batchConfig = useLocalHomeBatchConfig({
         controller: directoryActions,
         selectionType: local.batchSelectionType,
@@ -249,7 +254,7 @@ export const LibraryTuiLocalList: React.FC<LibraryTuiListCommonProps & {
         return (
             <StatusText status="empty-library">
                 {fileInput}
-                <span>{t('localMusic.noLocalMusic')}</span>
+                <span>{lyrionErrorText ?? t('localMusic.noLocalMusic')}</span>
                 {common.declaredActions.actions.includes('home-import-folder') ? (
                     <button type="button" disabled={importBusy} onClick={() => void homeActions.importFolder()} className="self-start opacity-70 hover:opacity-100 disabled:opacity-30">
                         {`[${actionState.scan?.active ? t('options.scanning') : actionState.importingFolder ? t('localMusic.importing') : t('localMusic.importFolder')}]`}

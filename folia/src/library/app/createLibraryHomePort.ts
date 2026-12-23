@@ -7,6 +7,7 @@ import { translateHomeMessage } from '../core/home/homeSources';
 import { importFolder, resyncAllFolders, LOCAL_MUSIC_SCAN_PROGRESS_EVENT } from '../../services/localMusicService';
 import { getLocalLibraryAvailability } from '../../services/localLibraryAvailability';
 import { requestFoliaPlaylistImport } from '../../components/folia-playlists/foliaPlaylistDialogStore';
+import { isLyrionLibraryActive } from '../../services/lyrionLibraryBridge';
 import { useOnlineProviderAccountStore } from '../../stores/useOnlineProviderAccountStore';
 import { selectProviderPersonalFm, usePersonalFmModeStore } from '../../stores/usePersonalFmModeStore';
 import { isSamePersonalFmSelection, normalizePersonalFmSelection, toPersonalFmRequestOptions } from '../../services/onlineMusic/fmModes';
@@ -36,8 +37,20 @@ export const createLibraryHomePort = (getSurface: () => HomePortSurface): Librar
     let launched: { songs: SongResult[]; providerId: string; station: string | null; selection: PersonalFmSelection | null } | null = null;
     return {
         localAvailability: () => getLocalLibraryAvailability(),
-        importFolder: async () => (await importFolder()).length,
-        resyncAllFolders: async () => (await resyncAllFolders())?.length ?? 0,
+        importFolder: async () => {
+            if (isLyrionLibraryActive()) {
+                throw new Error('Local folder import is not available while Lyrion owns the library');
+            }
+            return (await importFolder()).length;
+        },
+        resyncAllFolders: async () => {
+            if (isLyrionLibraryActive()) {
+                // F4-A: no Dexie scan; refreshing re-reads the Rust library instead.
+                await getSurface().onRefreshLocalSongs();
+                return 0;
+            }
+            return (await resyncAllFolders())?.length ?? 0;
+        },
         // 交给宿主的导入对话框：它读文件（JSON 与 M3U 都认）、给预览、确认后才写，结果也是它来说。
         importPlaylistFile: async (file) => {
             const outcome = await requestFoliaPlaylistImport(file);

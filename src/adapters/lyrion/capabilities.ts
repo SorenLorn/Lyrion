@@ -1,0 +1,182 @@
+import type { AdapterCapability } from "./types";
+
+/**
+ * Capability registry for the Lyrion ↔ Folia adapter.
+ *
+ * Status meanings:
+ * - "supported": Lyrion backend + adapter entry exist in F1-B (read-only subset);
+ * - "not-connected": backend exists, adapter wiring is deferred to a later phase;
+ * - "unsupported": backend capability does not exist yet (documented gap).
+ *
+ * No entry creates fake data or pretends a missing backend feature works.
+ */
+export const LYrionCapabilities: readonly AdapterCapability[] = [
+  {
+    id: "player.state",
+    status: "supported",
+    lyrionInterfaces: ["player_get_state", "player:state", "player:progress", "player:device", "player:error", "player:underrun", "player:track-ended"],
+    foliaArea: "Playback store / Player UI",
+    notes: "F1-B: read-only playerAdapter consumes snapshot + six events with freshness rules; F3 drives Folia's playback store/runtime from it.",
+  },
+  {
+    id: "player.transport",
+    status: "supported",
+    lyrionInterfaces: ["player_play", "player_pause", "player_stop", "player_seek"],
+    foliaArea: "Playback transport / Floating Player",
+    notes: "F3: transport commands are dispatched through playerAdapter; Folia's local <audio>/Web Audio transport is bypassed in Tauri.",
+  },
+  {
+    id: "player.queue",
+    status: "supported",
+    lyrionInterfaces: [
+      "player_get_queue",
+      "player_set_queue",
+      "player_next",
+      "player_previous",
+      "player_set_repeat",
+      "player_set_shuffle",
+      "player:track-ended",
+    ],
+    foliaArea: "Queue / UnifiedPanel",
+    notes: "F3: queue snapshot is projected from the Rust queue; next/previous/repeat/shuffle/whole-queue replacement dispatch existing commands. Add/remove/move/clear editing remains F5 (see library.queue_edit).",
+  },
+  {
+    id: "player.volume_device",
+    status: "supported",
+    lyrionInterfaces: [
+      "player_set_volume",
+      "player_set_muted",
+      "player_set_output_device",
+      "player_list_output_devices",
+      "player:device",
+    ],
+    foliaArea: "Audio settings / output device",
+    notes: "F3: volume/mute/output-device writes dispatch through playerAdapter and device snapshots/events update Folia's audio settings store.",
+  },
+  {
+    id: "player.errors",
+    status: "supported",
+    lyrionInterfaces: ["player:error"],
+    foliaArea: "Status messages / error UX",
+    notes: "F3: playerAdapter records errors and the Folia runtime surfaces command/event errors as status messages.",
+  },
+  {
+    id: "library.read",
+    status: "supported",
+    lyrionInterfaces: [
+      "library_list_tracks",
+      "library_get_track",
+      "library_list_albums",
+      "library_get_album",
+      "library_list_artists",
+      "library_get_artist",
+      "library_get_album_tracks",
+      "library_get_artist_tracks",
+      "library_list_playlists",
+      "library_get_playlist",
+      "library_get_playlist_tracks",
+      "library_get_history",
+      "library_list_roots",
+      "providers_list",
+    ],
+    foliaArea: "Library suites / collection pages / search",
+    notes: "F1-B: read-only libraryAdapter + TrackSummary→FoliaSong mapping; Folia UI wiring is F4.",
+  },
+  {
+    id: "settings.read",
+    status: "supported",
+    lyrionInterfaces: ["settings_get"],
+    foliaArea: "Settings read / Electron getSettings compat",
+    notes: "F1-B: settingsAdapter maps core settings to a Folia-compatible read-only object.",
+  },
+  {
+    id: "window.controls",
+    status: "supported",
+    lyrionInterfaces: [
+      "@tauri-apps/api/window",
+      "core:window:allow-minimize",
+      "core:window:allow-toggle-maximize",
+      "core:window:allow-set-fullscreen",
+      "core:window:allow-close",
+      "core:window:allow-start-dragging",
+    ],
+    foliaArea: "WindowControls / custom titlebar",
+    notes:
+      "F1-C.1: facade maps minimize/maximize/fullscreen/close/isMaximized/isFullscreen/onWindowFullscreenChanged; the titlebar drag zone uses data-tauri-drag-region (drag + double-click maximize).",
+  },
+  {
+    id: "external.open",
+    status: "supported",
+    lyrionInterfaces: ["opener:allow-open-url (http/https scope)", "@tauri-apps/plugin-opener"],
+    foliaArea: "outsideLink / external URLs",
+    notes:
+      "F1-C.1: official opener plugin hands the URL to the system default browser; facade rejects non-http(s) and credential URLs and surfaces opener failures.",
+  },
+  {
+    id: "library.scan",
+    status: "unsupported",
+    lyrionInterfaces: ["library_list_roots"],
+    foliaArea: "Local folder import / scan management",
+    notes: "No add/remove root or start/cancel scan IPC commands yet.",
+  },
+  {
+    id: "library.queue_edit",
+    status: "unsupported",
+    lyrionInterfaces: ["player_set_queue"],
+    foliaArea: "Queue editing / reorder",
+    notes: "No queue add/remove/move/clear command; whole-queue replacement only.",
+  },
+  {
+    id: "library.playlist_write",
+    status: "unsupported",
+    lyrionInterfaces: [],
+    foliaArea: "Folia playlists / favorites",
+    notes: "Playlist read-only queries exist; CRUD/collection writes do not.",
+  },
+  {
+    id: "lyrics.read",
+    status: "unsupported",
+    lyrionInterfaces: [],
+    foliaArea: "Lyrics rendering / lyric match",
+    notes: "lyrion-lyrics is a skeleton; no library_get_lyrics command.",
+  },
+  {
+    id: "cover.read",
+    status: "unsupported",
+    lyrionInterfaces: [],
+    foliaArea: "Cover art / album images",
+    notes: "cover_assets table exists; no cover protocol/command is registered.",
+  },
+  {
+    id: "settings.write",
+    status: "unsupported",
+    lyrionInterfaces: ["settings_get"],
+    foliaArea: "Settings modal",
+    notes: "settings_get exists; settings_update is not implemented. Facade intentionally omits saveSettings.",
+  },
+  {
+    id: "audio.analysis",
+    status: "unsupported",
+    lyrionInterfaces: [],
+    foliaArea: "Visualizers (spectrum / beat)",
+    notes: "Lyrion exposes no PCM/FFT audio tap; audio-reactive visuals cannot be wired.",
+  },
+  {
+    id: "desktop.electron",
+    status: "unsupported",
+    lyrionInterfaces: [],
+    foliaArea: "Tray/global shortcuts/remote/stage/OBS/wallpaper/updates/AI/mods/HiFi/cache",
+    notes: "F1-B exposes only the window/settings-read/external-link facade subset; other Electron APIs are intentionally absent.",
+  },
+  {
+    id: "online.providers",
+    status: "unsupported",
+    lyrionInterfaces: ["providers_list"],
+    foliaArea: "Online music / Navidrome / online lyrics / AI",
+    notes: "Lyrion currently implements the local provider only.",
+  },
+];
+
+export const CAPABILITY_BY_ID: ReadonlyMap<string, AdapterCapability> = new Map(
+  LYrionCapabilities.map((capability) => [capability.id, capability]),
+);

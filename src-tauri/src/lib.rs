@@ -612,6 +612,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_dialog::init())
+        // F1-C.1: external links are opened by the official opener plugin, which
+        // hands the URL to the system default browser. The frontend facade only
+        // forwards http/https URLs; see src/adapters/lyrion/electronFacade.ts.
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = setup_state(app)?;
             app.manage(state);

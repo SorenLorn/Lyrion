@@ -11,6 +11,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { agplRegistryEntryFor } from "./agpl-license-registry.mjs";
 
 const ALLOWED = new Set([
   "MIT",
@@ -36,9 +37,27 @@ const APPROVED_EXCEPTIONS = new Map([
     "BlueOak-1.0.0",
     {
       reason:
-        "O-32 approved dev-only exception: jsdom@31.3.0 test dependency chain (lru-cache); never enters runtime bundle",
+        "O-32 approved dev-only exception: jsdom@31.3.0 test chain (lru-cache) and F1-A Tailwind build chain (graceful-fs); never enters runtime bundle",
       devOnly: true,
-      packages: new Set(["lru-cache"]),
+      packages: new Set(["lru-cache", "graceful-fs"]),
+    },
+  ],
+  [
+    "0BSD",
+    {
+      reason:
+        "F1-A: Framer Motion runtime dependency tslib (0BSD permissive); exact package only",
+      devOnly: false,
+      packages: new Set(["tslib"]),
+    },
+  ],
+  [
+    "CC-BY-4.0",
+    {
+      reason:
+        "F1-A: autoprefixer/browserslist build-time browser data caniuse-lite (CC-BY-4.0); dev-only, not bundled as runtime code",
+      devOnly: true,
+      packages: new Set(["caniuse-lite"]),
     },
   ],
 ]);
@@ -118,10 +137,25 @@ function check(name, license, devOnly) {
   if (!license) return { ok: false, reason: "missing license metadata" };
   const value = String(license).trim();
   const upper = value.toUpperCase();
-  if (DENY_TOKENS.some((token) => upper.includes(token))) {
+  // F1-A: AGPL remains denied by default. Only exact, auditable entries in
+  // scripts/agpl-license-registry.mjs may pass, and they are reported below.
+  const agplRegistered = agplRegistryEntryFor(name, value, devOnly);
+  if (DENY_TOKENS.some((token) => upper.includes(token)) && !agplRegistered) {
     return { ok: false, reason: `denied license token in "${value}"` };
   }
   const context = { name, devOnly };
+  if (agplRegistered) {
+    return {
+      ok: true,
+      mpl: false,
+      agpl: {
+        token: value,
+        reason: agplRegistered.reason,
+        notice: agplRegistered.notice,
+      },
+      exceptions: [],
+    };
+  }
   if (!evaluateExpression(value, context)) {
     const restricted = exceptionTokens(value).filter((token) => {
       const entry = APPROVED_EXCEPTIONS.get(token);
@@ -130,7 +164,7 @@ function check(name, license, devOnly) {
     if (restricted.length > 0) {
       return {
         ok: false,
-        reason: `license "${value}" has exception(s) ${restricted.join(", ")} not allowed for package "${name}" (devOnly=${devOnly}); BlueOak-1.0.0 is restricted to the jsdom test chain (lru-cache)`,
+        reason: `license "${value}" has exception(s) ${restricted.join(", ")} not allowed for package "${name}" (devOnly=${devOnly}); restricted exceptions are package/dev-only scoped`,
       };
     }
     return {
@@ -160,6 +194,7 @@ const packages = lock.packages ?? {};
 const failures = [];
 const mpl = [];
 const exceptionsUsed = [];
+const agplRegisteredUsed = [];
 let checked = 0;
 let devOnlyChecked = 0;
 let productionChecked = 0;
@@ -177,7 +212,9 @@ for (const [relPath, entry] of Object.entries(packages)) {
       }
     }
   }
-  const name = entry.name ?? relPath.replace(/^node_modules\//, "");
+  // Nested installs (e.g. node_modules/a/node_modules/b) have no lockfile
+  // "name" field; normalize to the package name after the last node_modules.
+  const name = entry.name ?? relPath.replace(/^node_modules\//, "").split("/node_modules/").pop();
   // npm marks packages reachable only from devDependencies with dev=true.
   // Missing/false means the package is part of the production tree.
   const devOnly = entry.dev === true;
@@ -188,6 +225,11 @@ for (const [relPath, entry] of Object.entries(packages)) {
   if (!result.ok) failures.push(`${name} (${relPath}): ${result.reason}`);
   else {
     if (result.mpl) mpl.push(`${name} (${license})`);
+    if (result.agpl) {
+      agplRegisteredUsed.push(
+        `${name} (${result.agpl.token}) — registered AGPL package [${devOnly ? "dev-only" : "runtime"}] ${result.agpl.reason}; notice: ${result.agpl.notice}`,
+      );
+    }
     for (const ex of result.exceptions) {
       exceptionsUsed.push(
         `${name} (${license}) — ${ex.token} [${ex.devOnly ? "dev-only" : "global exception"}] ${ex.reason}`,
@@ -203,6 +245,10 @@ if (mpl.length > 0) {
 if (exceptionsUsed.length > 0) {
   console.log("Approved license exceptions used in npm (separate entries):");
   for (const item of exceptionsUsed) console.log(`  - ${item}`);
+}
+if (agplRegisteredUsed.length > 0) {
+  console.log("Registered AGPL npm packages (F1-A; see scripts/agpl-license-registry.mjs):");
+  for (const item of agplRegisteredUsed) console.log(`  - ${item}`);
 }
 if (failures.length > 0) {
   console.error("Frontend license gate FAILED:");

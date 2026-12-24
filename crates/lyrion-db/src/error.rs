@@ -33,6 +33,8 @@ pub enum DbError {
     Validation(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("scan in progress: {0}")]
+    ScanInProgress(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("invalid operation: {0}")]
@@ -59,6 +61,7 @@ impl DbError {
             ),
             Self::Validation(msg) => ApiError::validation(msg.clone()),
             Self::Conflict(msg) => ApiError::conflict(msg.clone()),
+            Self::ScanInProgress(msg) => ApiError::new(ApiErrorCode::ScanInProgress, msg.clone()),
             Self::NotFound(msg) => ApiError::not_found(msg.clone()),
             Self::InvalidOperation(msg) => ApiError::validation(msg.clone()),
             _ => ApiError::new(ApiErrorCode::DbError, "Database operation failed"),

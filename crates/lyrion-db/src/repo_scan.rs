@@ -116,6 +116,25 @@ impl Db {
                     "library root not found: {root_id}"
                 )));
             }
+            // Defense in depth: even a direct call that bypasses the scan
+            // manager must not delete a root referenced by a persisted
+            // queued/running scan task. The manager guard is the primary
+            // synchronization boundary; this check closes the DB-only path.
+            let active_scan_roots: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT root_ids_json FROM scan_tasks WHERE status IN ('queued', 'running')",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for raw in active_scan_roots {
+                let root_ids: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+                if root_ids.iter().any(|id| id == root_id) {
+                    return Err(DbError::ScanInProgress(format!(
+                        "cannot remove library root while a scan is active: {root_id}"
+                    )));
+                }
+            }
             tx.execute(
                 "DELETE FROM tracks WHERE provider_id = 'local' AND library_root_id = ?1",
                 [root_id],
@@ -168,12 +187,14 @@ impl Db {
     ///
     /// Only `Completed` roots apply missing markers; `Failed`/`Cancelled`
     /// outcomes never touch existing availability (DATABASE_SCHEMA §7.2).
+    /// Returns the number of existing tracks that were actually transitioned
+    /// to `missing` by this transaction.
     pub fn apply_root_scan_outcome(
         &self,
         outcome: &RootScanOutcome,
         scan_id: Option<&str>,
         now_ms: i64,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<u64> {
         api((|| {
             let mut conn = self.lock()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -212,7 +233,6 @@ impl Db {
                     missing_marked += changed as u64;
                 }
             }
-            let _ = missing_marked; // outcome.missing_marked is authoritative for the task report
 
             let last_complete: Option<i64> = if outcome.status == ScanRootStatus::Completed {
                 Some(now_ms)
@@ -240,7 +260,7 @@ impl Db {
             )?;
 
             tx.commit()?;
-            Ok(())
+            Ok(missing_marked)
         })())
     }
 

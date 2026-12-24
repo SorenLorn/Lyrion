@@ -6,4 +6,6 @@
 
 pub mod local;
 
-pub use local::{compute_fingerprint, scan_root, scan_root_with_progress, ExtensionClass, ScanProgress};
+pub use local::{
+    compute_fingerprint, scan_root, scan_root_with_progress, ExtensionClass, ScanProgress,
+};

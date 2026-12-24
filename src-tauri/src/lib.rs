@@ -18,12 +18,10 @@ use lyrion_core::{
     DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, HistoryEntry, LibraryRoot, LibrarySummary,
     OutputDevice, Page, PageQuery, PlaybackStateSnapshot, PlayerStateView, PlaylistDetail,
     PlaylistSummary, PlaylistTrackItem, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
-    ScanInfo, ScanMode, ScanStatus, SettingValues, TrackDetail, TrackQuery, TrackSummary,
-    API_VERSION,
+    ScanInfo, ScanMode, SettingValues, TrackDetail, TrackQuery, TrackSummary, API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
-use uuid::Uuid;
 
 use crate::player::{PlayerService, PlayerServiceHandle};
 use crate::scan::ScanManager;
@@ -247,16 +245,7 @@ async fn library_remove_root(state: State<'_, AppState>, root_id: String) -> Api
     }
     let db = Arc::clone(&state.db);
     let scan = Arc::clone(&state.scan);
-    run_blocking(move || {
-        if scan.is_root_active(&root_id) {
-            return Err(ApiError::new(
-                ApiErrorCode::ScanInProgress,
-                "cannot remove a root while it is being scanned",
-            ));
-        }
-        db.remove_root(&root_id)
-    })
-    .await
+    run_blocking(move || scan::remove_root_guarded(&db, &scan, &root_id)).await
 }
 
 #[tauri::command]
@@ -268,62 +257,8 @@ async fn scan_start(
 ) -> ApiResult<ScanInfo> {
     let db = Arc::clone(&state.db);
     let scan = Arc::clone(&state.scan);
-    let app = app.clone();
     run_blocking(move || {
-        let ids: Vec<String> = match root_ids {
-            None => db.list_roots()?.into_iter().map(|root| root.id).collect(),
-            Some(ids) => {
-                let mut cleaned = Vec::new();
-                for raw in ids {
-                    let id = raw.trim().to_string();
-                    if id.is_empty() {
-                        return Err(ApiError::validation("rootIds must not contain empty ids"));
-                    }
-                    if !cleaned.contains(&id) {
-                        cleaned.push(id);
-                    }
-                }
-                if cleaned.is_empty() {
-                    return Err(ApiError::validation("rootIds must not be empty"));
-                }
-                for id in &cleaned {
-                    if db.get_root(id)?.is_none() {
-                        return Err(ApiError::not_found(format!(
-                            "library root not found: {id}"
-                        )));
-                    }
-                }
-                cleaned
-            }
-        };
-        if ids.is_empty() {
-            return Err(ApiError::validation("no library roots configured"));
-        }
-        let info = ScanInfo {
-            id: Uuid::new_v4().to_string(),
-            root_ids: ids,
-            mode: mode.unwrap_or(ScanMode::Incremental),
-            status: ScanStatus::Queued,
-            phase: None,
-            started_at: None,
-            finished_at: None,
-            discovered: 0,
-            processed: 0,
-            added: 0,
-            updated: 0,
-            moved: 0,
-            missing_marked: 0,
-            skipped: 0,
-            errors: 0,
-            error_message: None,
-            current_path_hint: None,
-            root_results: Vec::new(),
-        };
-        scan.try_begin(info.clone())?;
-        if let Err(err) = db.upsert_scan_task(&info, now_ms()) {
-            scan.clear(&info.id);
-            return Err(err);
-        }
+        let info = scan::begin_scan(&db, &scan, root_ids, mode, now_ms())?;
         scan::emit_state(&app, &info);
         scan::spawn_scan_job(app, Arc::clone(&db), Arc::clone(&scan), info.clone());
         Ok(info)

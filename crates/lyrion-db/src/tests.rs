@@ -2,7 +2,7 @@
 //! These tests run against the real bundled SQLite engine.
 
 use lyrion_core::{
-    ProviderKind, ProviderRecord, ProviderRepository, RootScanOutcome, ScanStatus, ScanRootStatus,
+    ProviderKind, ProviderRecord, ProviderRepository, RootScanOutcome, ScanRootStatus, ScanStatus,
     ScanTrackAction, ScannedTrack, TrackAvailability,
 };
 use rusqlite::params;
@@ -601,7 +601,11 @@ fn non_completed_outcomes_never_persist_partial_tracks() {
     let db = Db::open_in_memory().unwrap();
     let root = db.add_root(r"C:\Music\Partial", 100).unwrap();
     for status in [ScanRootStatus::Failed, ScanRootStatus::Cancelled] {
-        let track = scanned("t-partial", r"C:\Music\Partial\a.wav", ScanTrackAction::Added);
+        let track = scanned(
+            "t-partial",
+            r"C:\Music\Partial\a.wav",
+            ScanTrackAction::Added,
+        );
         let outcome = make_outcome(&root.id, status, track, vec![]);
         db.apply_root_scan_outcome(&outcome, Some("scan-partial"), 200)
             .unwrap();
@@ -614,7 +618,10 @@ fn non_completed_outcomes_never_persist_partial_tracks() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 0, "failed/cancelled outcomes must not persist tracks");
+    assert_eq!(
+        count, 0,
+        "failed/cancelled outcomes must not persist tracks"
+    );
 }
 
 #[test]
@@ -748,6 +755,81 @@ fn recover_interrupted_scans_converges_running_rows_to_failed() {
     );
     // Idempotent: a second recovery finds nothing left to fix.
     assert_eq!(db.recover_interrupted_scans(6_000).unwrap(), 0);
+}
+
+#[test]
+fn remove_root_refuses_while_queued_or_running_scan_references_root() {
+    let db = Db::open_in_memory().unwrap();
+    let root_a = db.add_root(r"C:\Music\ScanA", 100).unwrap();
+    let root_b = db.add_root(r"C:\Music\ScanB", 101).unwrap();
+
+    let mut queued = scan_info(ScanStatus::Queued);
+    queued.id = "scan-q".into();
+    queued.root_ids = vec![root_a.id.clone()];
+    db.upsert_scan_task(&queued, 100).unwrap();
+    assert_eq!(
+        db.remove_root(&root_a.id).unwrap_err().code,
+        lyrion_core::ApiErrorCode::ScanInProgress
+    );
+    // A root not referenced by the queued task is unaffected.
+    db.remove_root(&root_b.id).unwrap();
+
+    let mut running = queued.clone();
+    running.id = "scan-r".into();
+    running.status = ScanStatus::Running;
+    db.upsert_scan_task(&running, 110).unwrap();
+    assert_eq!(
+        db.remove_root(&root_a.id).unwrap_err().code,
+        lyrion_core::ApiErrorCode::ScanInProgress
+    );
+
+    let mut failed = running;
+    failed.status = ScanStatus::Failed;
+    db.upsert_scan_task(&failed, 120).unwrap();
+    let mut cancelled = queued;
+    cancelled.status = ScanStatus::Cancelled;
+    db.upsert_scan_task(&cancelled, 121).unwrap();
+    db.remove_root(&root_a.id).unwrap();
+    assert!(db.get_root(&root_a.id).unwrap().is_none());
+}
+
+#[test]
+fn apply_root_scan_outcome_returns_actual_newly_missing_count() {
+    let db = Db::open_in_memory().unwrap();
+    let root = db.add_root(r"C:\Music\MissingCount", 100).unwrap();
+    let path = r"C:\Music\MissingCount\a.wav";
+    let first = make_outcome(
+        &root.id,
+        ScanRootStatus::Completed,
+        scanned("t1", path, ScanTrackAction::Added),
+        vec![],
+    );
+    assert_eq!(
+        db.apply_root_scan_outcome(&first, Some("scan-1"), 1_000)
+            .unwrap(),
+        0
+    );
+
+    // A repeated missing marker for an already-missing track changes 0 rows.
+    let mut missing = make_outcome(
+        &root.id,
+        ScanRootStatus::Completed,
+        scanned("t1", path, ScanTrackAction::Updated),
+        vec!["t1".into()],
+    );
+    missing.tracks.clear();
+    assert_eq!(
+        db.apply_root_scan_outcome(&missing, Some("scan-2"), 2_000)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.apply_root_scan_outcome(&missing, Some("scan-3"), 3_000)
+            .unwrap(),
+        0
+    );
+    let detail = db.get_track_detail("t1").unwrap().unwrap();
+    assert_eq!(detail.summary.availability, TrackAvailability::Missing);
 }
 
 fn scan_info(status: ScanStatus) -> lyrion_core::ScanInfo {

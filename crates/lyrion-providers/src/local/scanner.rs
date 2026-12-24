@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use lyrion_core::{
-    RootScanOutcome, ScanMode, ScanPhase, ScanRootStatus, ScanTrackAction, ScanTrackRef, ScannedTrack,
-    TrackAvailability,
+    RootScanOutcome, ScanMode, ScanPhase, ScanRootStatus, ScanTrackAction, ScanTrackRef,
+    ScannedTrack, TrackAvailability,
 };
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -295,9 +295,7 @@ pub fn scan_root_with_progress(
     } else {
         existing
             .iter()
-            .filter(|t| {
-                !file_keys.contains(t.external_id.as_str()) && !suppressed_by_failed_dir(t)
-            })
+            .filter(|t| !file_keys.contains(t.external_id.as_str()) && !suppressed_by_failed_dir(t))
             .collect()
     };
 
@@ -846,7 +844,10 @@ mod tests {
             },
         );
         assert_eq!(mid.status, ScanRootStatus::Cancelled);
-        assert!(mid.tracks.is_empty(), "cancelled scan must drop partial tracks");
+        assert!(
+            mid.tracks.is_empty(),
+            "cancelled scan must drop partial tracks"
+        );
         assert!(mid.missing_track_ids.is_empty());
         assert_eq!(mid.missing_marked, 0);
         let _ = fs::remove_dir_all(root);

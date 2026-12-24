@@ -37,6 +37,9 @@ import type {
   QueueContext,
   QueueSnapshot,
   RepeatMode,
+  ScanInfo,
+  ScanMode,
+  ScanProgressEvent,
   SettingValues,
   TrackDetail,
   TrackQuery,
@@ -66,11 +69,26 @@ export interface PlayerEventHandlers {
 
 export type PlayerUnsubscribe = () => void;
 
+/** Canonical Tauri event names emitted by the Rust scan job manager (F4-D). */
+export const SCAN_EVENT_NAMES = {
+  progress: "scan:progress",
+  state: "scan:state",
+} as const;
+
+export interface ScanEventHandlers {
+  state?: (payload: ScanInfo) => void;
+  progress?: (payload: ScanProgressEvent) => void;
+}
+
+export type ScanUnsubscribe = () => void;
+
 export interface IpcBridge {
   appBootstrap(): Promise<BootstrapData>;
   diagnosticsGet(): Promise<DiagnosticsData>;
   settingsGet(): Promise<SettingValues>;
   libraryListRoots(): Promise<LibraryRoot[]>;
+  libraryAddRoot(path: string): Promise<LibraryRoot>;
+  libraryRemoveRoot(rootId: Id): Promise<void>;
   libraryListTracks(query: TrackQuery): Promise<Page<TrackSummary>>;
   libraryGetTrack(id: Id): Promise<TrackDetail>;
   libraryListAlbums(query: AlbumQuery): Promise<Page<AlbumSummary>>;
@@ -126,6 +144,15 @@ export interface IpcBridge {
    * unsubscribe function that detaches every registered listener.
    */
   subscribePlayerEvents(handlers: PlayerEventHandlers): Promise<PlayerUnsubscribe>;
+  scanStart(rootIds?: Id[] | null, mode?: ScanMode | null): Promise<ScanInfo>;
+  scanCancel(scanId: Id): Promise<void>;
+  scanGet(scanId: Id): Promise<ScanInfo | null>;
+  scanLatest(): Promise<ScanInfo | null>;
+  /**
+   * Unified subscription entry for `scan:*` events. Returns one unsubscribe
+   * function that detaches every registered listener.
+   */
+  subscribeScanEvents(handlers: ScanEventHandlers): Promise<ScanUnsubscribe>;
 }
 
 function realBridge(): IpcBridge {
@@ -134,6 +161,8 @@ function realBridge(): IpcBridge {
     diagnosticsGet: () => invoke<DiagnosticsData>("diagnostics_get"),
     settingsGet: () => invoke<SettingValues>("settings_get"),
     libraryListRoots: () => invoke<LibraryRoot[]>("library_list_roots"),
+    libraryAddRoot: (path) => invoke<LibraryRoot>("library_add_root", { path }),
+    libraryRemoveRoot: (rootId) => invoke<void>("library_remove_root", { rootId }),
     libraryListTracks: (query) => invoke<Page<TrackSummary>>("library_list_tracks", { query }),
     libraryGetTrack: (id) => invoke<TrackDetail>("library_get_track", { id }),
     libraryListAlbums: (query) => invoke<Page<AlbumSummary>>("library_list_albums", { query }),
@@ -197,6 +226,53 @@ function realBridge(): IpcBridge {
       }),
     playerListOutputDevices: () =>
       invoke<Array<{ id: string | null; name: string }>>("player_list_output_devices"),
+    scanStart: (rootIds, mode) =>
+      invoke<ScanInfo>("scan_start", {
+        rootIds: rootIds ?? null,
+        mode: mode ?? null,
+      }),
+    scanCancel: (scanId) => invoke<void>("scan_cancel", { scanId }),
+    scanGet: (scanId) => invoke<ScanInfo | null>("scan_get", { scanId }),
+    scanLatest: () => invoke<ScanInfo | null>("scan_latest"),
+    subscribeScanEvents: async (handlers) => {
+      const entries: Array<[string, (payload: unknown) => void]> = [];
+      const add = <K extends keyof ScanEventHandlers>(key: K, name: string) => {
+        const handler = handlers[key];
+        if (!handler) return;
+        entries.push([
+          name,
+          (payload) => {
+            try {
+              (handler as (value: unknown) => void)(payload);
+            } catch (error: unknown) {
+              console.warn(`[IPC] ${name} handler failed`, error);
+            }
+          },
+        ]);
+      };
+      add("state", SCAN_EVENT_NAMES.state);
+      add("progress", SCAN_EVENT_NAMES.progress);
+
+      let cancelled = false;
+      const unlistens: UnlistenFn[] = [];
+      await Promise.all(
+        entries.map(async ([name, handler]) => {
+          const unlisten = await listen<unknown>(name, (event) => handler(event.payload));
+          if (cancelled) {
+            unlisten();
+          } else {
+            unlistens.push(unlisten);
+          }
+        }),
+      );
+      return () => {
+        if (cancelled) return;
+        cancelled = true;
+        for (const unlisten of unlistens.splice(0)) {
+          unlisten();
+        }
+      };
+    },
     subscribePlayerEvents: async (handlers) => {
       const entries: Array<[string, (payload: unknown) => void]> = [];
       const add = <K extends keyof PlayerEventHandlers>(key: K, name: string) => {
@@ -254,6 +330,8 @@ export const ipc: IpcBridge = {
   diagnosticsGet: () => currentBridge().diagnosticsGet(),
   settingsGet: () => currentBridge().settingsGet(),
   libraryListRoots: () => currentBridge().libraryListRoots(),
+  libraryAddRoot: (path) => currentBridge().libraryAddRoot(path),
+  libraryRemoveRoot: (rootId) => currentBridge().libraryRemoveRoot(rootId),
   libraryListTracks: (query) => currentBridge().libraryListTracks(query),
   libraryGetTrack: (id) => currentBridge().libraryGetTrack(id),
   libraryListAlbums: (query) => currentBridge().libraryListAlbums(query),
@@ -290,6 +368,11 @@ export const ipc: IpcBridge = {
     currentBridge().playerSetQueue(trackIds, context, startIndex, autoplay),
   playerListOutputDevices: () => currentBridge().playerListOutputDevices(),
   subscribePlayerEvents: (handlers) => currentBridge().subscribePlayerEvents(handlers),
+  scanStart: (rootIds, mode) => currentBridge().scanStart(rootIds, mode),
+  scanCancel: (scanId) => currentBridge().scanCancel(scanId),
+  scanGet: (scanId) => currentBridge().scanGet(scanId),
+  scanLatest: () => currentBridge().scanLatest(),
+  subscribeScanEvents: (handlers) => currentBridge().subscribeScanEvents(handlers),
 };
 
 /**

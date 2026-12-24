@@ -2,7 +2,7 @@
 //! These tests run against the real bundled SQLite engine.
 
 use lyrion_core::{
-    ProviderKind, ProviderRecord, ProviderRepository, RootScanOutcome, ScanRootStatus,
+    ProviderKind, ProviderRecord, ProviderRepository, RootScanOutcome, ScanStatus, ScanRootStatus,
     ScanTrackAction, ScannedTrack, TrackAvailability,
 };
 use rusqlite::params;
@@ -594,4 +594,181 @@ fn scan_task_roundtrip_and_settings_persistence() {
     changed.audio.volume = 0.5;
     db.save_settings(&changed, 6).unwrap();
     assert_eq!(db.load_settings().unwrap().audio.volume, 0.5);
+}
+
+#[test]
+fn non_completed_outcomes_never_persist_partial_tracks() {
+    let db = Db::open_in_memory().unwrap();
+    let root = db.add_root(r"C:\Music\Partial", 100).unwrap();
+    for status in [ScanRootStatus::Failed, ScanRootStatus::Cancelled] {
+        let track = scanned("t-partial", r"C:\Music\Partial\a.wav", ScanTrackAction::Added);
+        let outcome = make_outcome(&root.id, status, track, vec![]);
+        db.apply_root_scan_outcome(&outcome, Some("scan-partial"), 200)
+            .unwrap();
+    }
+    let conn = db.lock().unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM tracks WHERE id = 't-partial'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0, "failed/cancelled outcomes must not persist tracks");
+}
+
+#[test]
+fn remove_root_deletes_only_its_tracks_and_prunes_orphans() {
+    let db = Db::open_in_memory().unwrap();
+    let root_a = db.add_root(r"C:\Music\A", 100).unwrap();
+    let root_b = db.add_root(r"C:\Music\B", 101).unwrap();
+
+    let mut track_a = scanned("t-a", r"C:\Music\A\a.wav", ScanTrackAction::Added);
+    track_a.album_title = Some("Only A".into());
+    track_a.artists = vec!["Artist A".into()];
+    track_a.artist_display = "Artist A".into();
+    let outcome_a = make_outcome(&root_a.id, ScanRootStatus::Completed, track_a, vec![]);
+    db.apply_root_scan_outcome(&outcome_a, Some("scan-a"), 1_000)
+        .unwrap();
+
+    let mut track_b = scanned("t-b", r"C:\Music\B\b.wav", ScanTrackAction::Added);
+    track_b.album_title = Some("Only B".into());
+    track_b.artists = vec!["Artist B".into()];
+    track_b.artist_display = "Artist B".into();
+    let outcome_b = make_outcome(&root_b.id, ScanRootStatus::Completed, track_b, vec![]);
+    db.apply_root_scan_outcome(&outcome_b, Some("scan-b"), 1_001)
+        .unwrap();
+
+    // History row referencing t-a must survive with a NULL track_id.
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO playback_history(track_id, track_title, started_at) VALUES('t-a', 'Song', 5)",
+            [],
+        )
+        .unwrap();
+    }
+
+    db.remove_root(&root_a.id).unwrap();
+
+    assert_eq!(db.list_roots().unwrap().len(), 1);
+    assert_eq!(db.list_roots().unwrap()[0].id, root_b.id);
+    assert!(db.get_track_detail("t-a").unwrap().is_none());
+    assert!(db.get_track_detail("t-b").unwrap().is_some());
+
+    let conn = db.lock().unwrap();
+    let albums: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT title FROM albums WHERE provider_id = 'local' ORDER BY title")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<String>>>().unwrap()
+    };
+    assert_eq!(albums, vec!["Only B".to_string()]);
+    let artists: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM artists WHERE provider_id = 'local' ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<Vec<String>>>().unwrap()
+    };
+    assert_eq!(artists, vec!["Artist B".to_string()]);
+    let (history_track, history_title): (Option<String>, String) = conn
+        .query_row(
+            "SELECT track_id, track_title FROM playback_history",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(history_track, None);
+    assert_eq!(history_title, "Song");
+    drop(conn);
+
+    // Removing a missing root reports NotFound.
+    assert_eq!(
+        db.remove_root(&root_a.id).unwrap_err().code,
+        lyrion_core::ApiErrorCode::NotFound
+    );
+}
+
+#[test]
+fn recover_interrupted_scans_converges_running_rows_to_failed() {
+    let db = Db::open_in_memory().unwrap();
+    let root_run = db.add_root(r"C:\Music\Run", 100).unwrap();
+    let root_idle = db.add_root(r"C:\Music\Idle", 101).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE library_roots SET last_scan_status = 'running' WHERE id = ?1",
+            params![root_run.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE library_roots SET last_scan_status = 'completed' WHERE id = ?1",
+            params![root_idle.id],
+        )
+        .unwrap();
+    }
+    let mut queued = scan_info(ScanStatus::Queued);
+    queued.id = "scan-q".into();
+    db.upsert_scan_task(&queued, 100).unwrap();
+    let mut running = scan_info(ScanStatus::Running);
+    running.id = "scan-r".into();
+    running.started_at = Some(110);
+    db.upsert_scan_task(&running, 110).unwrap();
+    let mut done = scan_info(ScanStatus::Completed);
+    done.id = "scan-c".into();
+    db.upsert_scan_task(&done, 120).unwrap();
+
+    let changed = db.recover_interrupted_scans(5_000).unwrap();
+    assert_eq!(changed, 2);
+    for id in ["scan-q", "scan-r"] {
+        let task = db.get_scan_task(id).unwrap().unwrap();
+        assert_eq!(task.status, ScanStatus::Failed);
+        assert_eq!(task.finished_at, Some(5_000));
+        assert_eq!(
+            task.error_message.as_deref(),
+            Some("scan interrupted by application exit")
+        );
+    }
+    assert_eq!(
+        db.get_scan_task("scan-c").unwrap().unwrap().status,
+        ScanStatus::Completed
+    );
+    let roots = db.list_roots().unwrap();
+    let run_root = roots.iter().find(|r| r.id == root_run.id).unwrap();
+    assert_eq!(
+        run_root.last_scan_status,
+        lyrion_core::LibraryRootScanStatus::Failed
+    );
+    let idle_root = roots.iter().find(|r| r.id == root_idle.id).unwrap();
+    assert_eq!(
+        idle_root.last_scan_status,
+        lyrion_core::LibraryRootScanStatus::Completed
+    );
+    // Idempotent: a second recovery finds nothing left to fix.
+    assert_eq!(db.recover_interrupted_scans(6_000).unwrap(), 0);
+}
+
+fn scan_info(status: ScanStatus) -> lyrion_core::ScanInfo {
+    lyrion_core::ScanInfo {
+        id: "scan-x".into(),
+        root_ids: vec!["root-1".into()],
+        mode: lyrion_core::ScanMode::Full,
+        status,
+        phase: None,
+        started_at: None,
+        finished_at: None,
+        discovered: 0,
+        processed: 0,
+        added: 0,
+        updated: 0,
+        moved: 0,
+        missing_marked: 0,
+        skipped: 0,
+        errors: 0,
+        error_message: None,
+        current_path_hint: None,
+        root_results: Vec::new(),
+    }
 }

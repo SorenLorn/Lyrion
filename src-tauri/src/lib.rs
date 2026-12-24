@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod player;
+mod scan;
 
 use lyrion_audio::{list_output_devices as list_audio_output_devices, EngineOptions};
 use lyrion_core::{
@@ -17,18 +18,22 @@ use lyrion_core::{
     DiagnosticsDb, DiagnosticsProvider, DiagnosticsScan, HistoryEntry, LibraryRoot, LibrarySummary,
     OutputDevice, Page, PageQuery, PlaybackStateSnapshot, PlayerStateView, PlaylistDetail,
     PlaylistSummary, PlaylistTrackItem, ProviderInfo, QueueContext, QueueSnapshot, RepeatMode,
-    ScanInfo, ScanStatus, SettingValues, TrackDetail, TrackQuery, TrackSummary, API_VERSION,
+    ScanInfo, ScanMode, ScanStatus, SettingValues, TrackDetail, TrackQuery, TrackSummary,
+    API_VERSION,
 };
 use lyrion_db::Db;
 use tauri::{Manager, State};
+use uuid::Uuid;
 
 use crate::player::{PlayerService, PlayerServiceHandle};
+use crate::scan::ScanManager;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt;
 use tracing_subscriber::fmt::format::FmtSpan;
 
 pub struct AppState {
     db: Arc<Db>,
+    scan: Arc<ScanManager>,
     log_dir: PathBuf,
     db_path: PathBuf,
     _log_guard: WorkerGuard,
@@ -70,6 +75,12 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
     let db_path = data_dir.join("lyrion.db");
     let backup_dir = data_dir.join("backups");
     let db = Arc::new(Db::open_write(&db_path, Some(&backup_dir))?);
+    let recovered = db
+        .recover_interrupted_scans(now_ms())
+        .map_err(|e| e.to_string())?;
+    if recovered > 0 {
+        tracing::warn!(recovered, "recovered interrupted scans from previous run");
+    }
     let settings = db.load_settings().map_err(|e| e.to_string())?;
     let engine_options = EngineOptions {
         output_device_id: settings.audio.output_device_id.clone(),
@@ -88,6 +99,7 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
 
     Ok(AppState {
         db,
+        scan: Arc::new(ScanManager::new()),
         log_dir,
         db_path,
         _log_guard: _guard,
@@ -106,18 +118,11 @@ fn app_info(app: &tauri::AppHandle) -> AppInfo {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Pure scan-status selection shared by `app_bootstrap` and `diagnostics_get`.
-fn active_scan_from_latest(latest_scan: Option<&ScanInfo>) -> Option<ScanInfo> {
-    latest_scan
-        .filter(|scan| matches!(scan.status, ScanStatus::Queued | ScanStatus::Running))
-        .cloned()
 }
 
 /// Pure player/queue selection for `app_bootstrap`: use the engine snapshot when
@@ -169,6 +174,7 @@ async fn app_bootstrap(
     state: State<'_, AppState>,
 ) -> ApiResult<BootstrapData> {
     let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
     let player = state.player.as_ref().map(|p| p.handle());
     run_blocking(move || {
         let settings = db.load_settings()?;
@@ -177,7 +183,7 @@ async fn app_bootstrap(
         let root_count = db.root_count()?;
         let providers = db.list_provider_infos()?;
         let latest_scan = db.latest_scan_task()?;
-        let active_scan = active_scan_from_latest(latest_scan.as_ref());
+        let active_scan = scan.active_snapshot();
 
         let (player, queue) =
             bootstrap_player_and_queue(player.map(|handle| handle.get_state()), &settings);
@@ -222,6 +228,147 @@ async fn settings_get(state: State<'_, AppState>) -> ApiResult<SettingValues> {
 async fn library_list_roots(state: State<'_, AppState>) -> ApiResult<Vec<LibraryRoot>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || db.list_roots()).await
+}
+
+#[tauri::command]
+async fn library_add_root(state: State<'_, AppState>, path: String) -> ApiResult<LibraryRoot> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let display = scan::validate_root_path(&path)?;
+        db.add_root(&display, now_ms())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn library_remove_root(state: State<'_, AppState>, root_id: String) -> ApiResult<()> {
+    if root_id.trim().is_empty() {
+        return Err(ApiError::validation("rootId must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
+    run_blocking(move || {
+        if scan.is_root_active(&root_id) {
+            return Err(ApiError::new(
+                ApiErrorCode::ScanInProgress,
+                "cannot remove a root while it is being scanned",
+            ));
+        }
+        db.remove_root(&root_id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn scan_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    root_ids: Option<Vec<String>>,
+    mode: Option<ScanMode>,
+) -> ApiResult<ScanInfo> {
+    let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
+    let app = app.clone();
+    run_blocking(move || {
+        let ids: Vec<String> = match root_ids {
+            None => db.list_roots()?.into_iter().map(|root| root.id).collect(),
+            Some(ids) => {
+                let mut cleaned = Vec::new();
+                for raw in ids {
+                    let id = raw.trim().to_string();
+                    if id.is_empty() {
+                        return Err(ApiError::validation("rootIds must not contain empty ids"));
+                    }
+                    if !cleaned.contains(&id) {
+                        cleaned.push(id);
+                    }
+                }
+                if cleaned.is_empty() {
+                    return Err(ApiError::validation("rootIds must not be empty"));
+                }
+                for id in &cleaned {
+                    if db.get_root(id)?.is_none() {
+                        return Err(ApiError::not_found(format!(
+                            "library root not found: {id}"
+                        )));
+                    }
+                }
+                cleaned
+            }
+        };
+        if ids.is_empty() {
+            return Err(ApiError::validation("no library roots configured"));
+        }
+        let info = ScanInfo {
+            id: Uuid::new_v4().to_string(),
+            root_ids: ids,
+            mode: mode.unwrap_or(ScanMode::Incremental),
+            status: ScanStatus::Queued,
+            phase: None,
+            started_at: None,
+            finished_at: None,
+            discovered: 0,
+            processed: 0,
+            added: 0,
+            updated: 0,
+            moved: 0,
+            missing_marked: 0,
+            skipped: 0,
+            errors: 0,
+            error_message: None,
+            current_path_hint: None,
+            root_results: Vec::new(),
+        };
+        scan.try_begin(info.clone())?;
+        if let Err(err) = db.upsert_scan_task(&info, now_ms()) {
+            scan.clear(&info.id);
+            return Err(err);
+        }
+        scan::emit_state(&app, &info);
+        scan::spawn_scan_job(app, Arc::clone(&db), Arc::clone(&scan), info.clone());
+        Ok(info)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn scan_cancel(state: State<'_, AppState>, scan_id: String) -> ApiResult<()> {
+    if scan_id.trim().is_empty() {
+        return Err(ApiError::validation("scanId must not be empty"));
+    }
+    let scan = Arc::clone(&state.scan);
+    run_blocking(move || scan.request_cancel(&scan_id)).await
+}
+
+#[tauri::command]
+async fn scan_get(state: State<'_, AppState>, scan_id: String) -> ApiResult<Option<ScanInfo>> {
+    if scan_id.trim().is_empty() {
+        return Err(ApiError::validation("scanId must not be empty"));
+    }
+    let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
+    run_blocking(move || {
+        if let Some(active) = scan.active_snapshot() {
+            if active.id == scan_id {
+                return Ok(Some(active));
+            }
+        }
+        db.get_scan_task(&scan_id)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn scan_latest(state: State<'_, AppState>) -> ApiResult<Option<ScanInfo>> {
+    let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
+    run_blocking(move || {
+        if let Some(active) = scan.active_snapshot() {
+            return Ok(Some(active));
+        }
+        db.latest_scan_task()
+    })
+    .await
 }
 
 #[tauri::command]
@@ -360,12 +507,13 @@ async fn diagnostics_get(
     state: State<'_, AppState>,
 ) -> ApiResult<DiagnosticsData> {
     let db = Arc::clone(&state.db);
+    let scan = Arc::clone(&state.scan);
     let db_path = state.db_path.clone();
     let log_dir = state.log_dir.clone();
     let player = state.player.as_ref().map(|p| p.handle());
     run_blocking(move || {
         let latest_scan = db.latest_scan_task()?;
-        let active = active_scan_from_latest(latest_scan.as_ref());
+        let active = scan.active_snapshot();
         let schema_version = db.schema_version().map_err(|e| e.to_api_error())?;
         let size_bytes = fs::metadata(&db_path).ok().map(|m| m.len());
         let providers = db
@@ -625,6 +773,12 @@ pub fn run() {
             app_bootstrap,
             settings_get,
             library_list_roots,
+            library_add_root,
+            library_remove_root,
+            scan_start,
+            scan_cancel,
+            scan_get,
+            scan_latest,
             library_list_tracks,
             library_get_track,
             library_list_albums,
@@ -790,45 +944,6 @@ mod tests {
         }
     }
 
-    fn scan_info(status: ScanStatus) -> ScanInfo {
-        ScanInfo {
-            id: "scan-1".into(),
-            root_ids: vec!["root-1".into()],
-            mode: lyrion_core::ScanMode::Full,
-            status,
-            phase: None,
-            started_at: None,
-            finished_at: None,
-            discovered: 0,
-            processed: 0,
-            added: 0,
-            updated: 0,
-            moved: 0,
-            missing_marked: 0,
-            skipped: 0,
-            errors: 0,
-            error_message: None,
-            current_path_hint: None,
-            root_results: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn active_scan_from_latest_only_keeps_queued_or_running() {
-        assert!(active_scan_from_latest(None).is_none());
-        for status in [ScanStatus::Queued, ScanStatus::Running] {
-            let active = active_scan_from_latest(Some(&scan_info(status))).expect("active scan");
-            assert_eq!(active.status, status);
-        }
-        for status in [
-            ScanStatus::Completed,
-            ScanStatus::Failed,
-            ScanStatus::Cancelled,
-        ] {
-            assert!(active_scan_from_latest(Some(&scan_info(status))).is_none());
-        }
-    }
-
     fn strip_comments_and_strings(source: &str) -> String {
         let mut out = String::with_capacity(source.len());
         let mut chars = source.chars().peekable();
@@ -907,9 +1022,14 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 33, "expected 33 Tauri commands");
+        assert_eq!(bodies.len(), 39, "expected 39 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
+            "db.add_root(",
+            "db.remove_root(",
+            "db.get_root(",
+            "db.upsert_scan_task(",
+            "db.get_scan_task(",
             "db.library_counts(",
             "db.root_count(",
             "db.list_provider_infos(",

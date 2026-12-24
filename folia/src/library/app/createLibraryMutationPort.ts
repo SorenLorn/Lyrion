@@ -13,6 +13,22 @@ import { useExploreFeedStore } from '../../stores/useExploreFeedStore';
 import { localCollectionCoverKey } from '../core/collection/cover/localCollectionCover';
 import { localCollectionCovers } from '../core/collection/cover/localCollectionCovers.service';
 import { openFoliaExportDialog, openFoliaTransferDialog } from '../../components/folia-playlists/foliaPlaylistDialogStore';
+import {
+    getLyrionLibraryRoots,
+    isLyrionLibraryActive,
+    refreshLyrionRoots,
+    removeLyrionRoot,
+    startLyrionScan,
+} from '../../services/lyrionLibraryBridge';
+
+// F4-D: match a Folia folder name against a Rust-managed library root.
+function matchLyrionRoot(folderName: string) {
+    const base = folderName.split(/[\\/]/).filter(Boolean).pop() ?? folderName;
+    return getLyrionLibraryRoots().find(root =>
+        root.path === folderName || root.displayName === folderName ||
+        root.path.split(/[\\/]/).filter(Boolean).pop() === base
+    );
+}
 
 // src/library/app/createLibraryMutationPort.ts
 // 把首页 surface 上的来源动作装配成 Library Core 的变更端口：本地曲库与 Navidrome 的读写、
@@ -59,18 +75,38 @@ export const createLibraryMutationPort = ({
         },
         matchSong: async (songId) => dialogs.matchSong(songId),
         resyncFolder: async (collection) => {
+            if (isLyrionLibraryActive()) {
+                // F4-D: Rust scans the matched root; the runtime reloads on completion.
+                await refreshLyrionRoots();
+                const root = matchLyrionRoot(collection.name);
+                if (root) await startLyrionScan([root.id]);
+                return;
+            }
             const importedSongs = await resyncFolder(collection.name);
             if (importedSongs !== null) {
                 await surface.onRefreshLocalSongs();
             }
         },
         resyncAllFolders: async () => {
+            if (isLyrionLibraryActive()) {
+                const roots = await refreshLyrionRoots();
+                if (roots.length > 0) await startLyrionScan(null);
+                return;
+            }
             const importedSongs = await resyncAllFolders();
             if (importedSongs !== null) {
                 await surface.onRefreshLocalSongs();
             }
         },
         deleteFolder: async (collection) => {
+            if (isLyrionLibraryActive()) {
+                // F4-D: remove the managed root only; user files are never deleted.
+                await refreshLyrionRoots();
+                const root = matchLyrionRoot(collection.name);
+                if (root) await removeLyrionRoot(root.id);
+                surface.onRefreshLocalSongs();
+                return;
+            }
             await deleteFolderSongs(collection.name);
             surface.onRefreshLocalSongs();
         },

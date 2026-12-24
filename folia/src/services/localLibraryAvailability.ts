@@ -1,6 +1,8 @@
 // src/services/localLibraryAvailability.ts
 // Centralizes the secure-context requirement for browser local-library access.
 
+import { isLyrionLibraryActive } from './lyrionLibraryBridge';
+
 export interface LocalLibraryAvailability {
   supported: boolean;
   reason: 'insecure-http' | 'file-system-api-unavailable' | null;
@@ -8,6 +10,8 @@ export interface LocalLibraryAvailability {
 
 export const getLocalLibraryAvailability = (): LocalLibraryAvailability => {
   if (typeof window === 'undefined') return { supported: false, reason: 'file-system-api-unavailable' };
+  // F4-D: in Tauri the Rust library owns folder access; no browser FS API is needed.
+  if (isLyrionLibraryActive()) return { supported: true, reason: null };
   if (window.electron) return { supported: true, reason: null };
   const currentLocation = window.location;
   if (!currentLocation) return { supported: false, reason: 'file-system-api-unavailable' };

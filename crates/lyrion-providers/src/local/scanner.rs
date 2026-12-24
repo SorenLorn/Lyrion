@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use lyrion_core::{
-    RootScanOutcome, ScanMode, ScanRootStatus, ScanTrackAction, ScanTrackRef, ScannedTrack,
+    RootScanOutcome, ScanMode, ScanPhase, ScanRootStatus, ScanTrackAction, ScanTrackRef, ScannedTrack,
     TrackAvailability,
 };
 use uuid::Uuid;
@@ -101,7 +101,20 @@ fn to_scanned(
     }
 }
 
-/// Scan one library root.
+/// Progress notification raised by [`scan_root_with_progress`].
+///
+/// Progress is advisory only: it never changes scan semantics and never
+/// replaces the persisted [`RootScanOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanProgress {
+    pub root_id: String,
+    pub phase: ScanPhase,
+    pub discovered: u64,
+    pub processed: u64,
+    pub current_path: Option<String>,
+}
+
+/// Scan one library root (no progress callback).
 ///
 /// `cancel` is polled during traversal and parsing. If it returns `true` the
 /// root ends `Cancelled` and never marks missing. A traversal/root failure ends
@@ -113,6 +126,18 @@ pub fn scan_root(
     existing: &[ScanTrackRef],
     mode: ScanMode,
     cancel: &dyn Fn() -> bool,
+) -> RootScanOutcome {
+    scan_root_with_progress(root_id, root_path, existing, mode, cancel, &|_| {})
+}
+
+/// Scan one library root and report traversal/parse progress through `progress`.
+pub fn scan_root_with_progress(
+    root_id: &str,
+    root_path: &Path,
+    existing: &[ScanTrackRef],
+    mode: ScanMode,
+    cancel: &dyn Fn() -> bool,
+    progress: &dyn Fn(&ScanProgress),
 ) -> RootScanOutcome {
     if cancel() {
         return empty_outcome(root_id, ScanRootStatus::Cancelled, Some("cancelled".into()));
@@ -136,25 +161,58 @@ pub fn scan_root(
         }
     }
 
-    // 1) Traverse. Any traversal error fails the root (no missing marking).
+    // 1) Traverse. Root-level traversal errors fail the root (no missing
+    //    marking); a single unreadable file or subdirectory is isolated and
+    //    counted so one bad entry never aborts the whole scan.
+    let root_key = lyrion_core::path_key(&lyrion_core::strip_windows_verbatim(
+        &root_path.to_string_lossy(),
+    ));
     let mut files: Vec<FileEntry> = Vec::new();
+    let mut traversal_errors: u64 = 0;
+    let mut unreadable_keys: HashSet<String> = HashSet::new();
+    let mut failed_dir_keys: HashSet<String> = HashSet::new();
+    let mut unknown_traversal_error = false;
     for entry in WalkDir::new(root_path).follow_links(false) {
         if cancel() {
             let mut out =
                 empty_outcome(root_id, ScanRootStatus::Cancelled, Some("cancelled".into()));
             out.discovered = files.len() as u64;
+            out.errors = traversal_errors;
             return out;
         }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                let mut out = empty_outcome(
-                    root_id,
-                    ScanRootStatus::Failed,
-                    Some(format!("traversal error: {e}")),
-                );
-                out.discovered = files.len() as u64;
-                return out;
+                let is_root_error = e.depth() == 0
+                    || e.path()
+                        .map(|p| {
+                            lyrion_core::path_key(&lyrion_core::strip_windows_verbatim(
+                                &p.to_string_lossy(),
+                            )) == root_key
+                        })
+                        .unwrap_or(false);
+                if is_root_error {
+                    let mut out = empty_outcome(
+                        root_id,
+                        ScanRootStatus::Failed,
+                        Some(format!("traversal error: {e}")),
+                    );
+                    out.discovered = files.len() as u64;
+                    out.errors = traversal_errors;
+                    return out;
+                }
+                traversal_errors += 1;
+                match e.path() {
+                    Some(p) => {
+                        failed_dir_keys.insert(lyrion_core::path_key(
+                            &lyrion_core::strip_windows_verbatim(&p.to_string_lossy()),
+                        ));
+                    }
+                    // Without a path we cannot know which tracks were skipped;
+                    // suppress move/missing reasoning for the whole root.
+                    None => unknown_traversal_error = true,
+                }
+                continue;
             }
         };
         if !entry.file_type().is_file() {
@@ -170,16 +228,15 @@ pub fn scan_root(
             ExtensionClass::Supported(fmt) => (fmt, true, None),
             ExtensionClass::Unsupported(fmt, reason) => (fmt, false, Some(reason)),
         };
+        let display = lyrion_core::strip_windows_verbatim(&path.to_string_lossy());
+        let key = lyrion_core::path_key(&display);
         let meta = match entry.metadata() {
             Ok(m) => m,
-            Err(e) => {
-                let mut out = empty_outcome(
-                    root_id,
-                    ScanRootStatus::Failed,
-                    Some(format!("metadata error: {e}")),
-                );
-                out.discovered = files.len() as u64;
-                return out;
+            Err(_) => {
+                // Isolate a single unreadable file: count it and keep going.
+                traversal_errors += 1;
+                unreadable_keys.insert(key);
+                continue;
             }
         };
         let size = meta.len() as i64;
@@ -188,15 +245,22 @@ pub fn scan_root(
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64);
-        let display = lyrion_core::strip_windows_verbatim(&path.to_string_lossy());
         files.push(FileEntry {
             path: path.to_path_buf(),
-            external_id: lyrion_core::path_key(&display),
+            external_id: key,
             size,
             mtime_ms: mtime,
             format,
             supported,
             unsupported_reason,
+        });
+        let discovered = files.len() as u64;
+        progress(&ScanProgress {
+            root_id: root_id.to_string(),
+            phase: ScanPhase::Traverse,
+            discovered,
+            processed: 0,
+            current_path: Some(display),
         });
     }
     files.sort_by(|a, b| a.external_id.cmp(&b.external_id));
@@ -207,11 +271,35 @@ pub fn scan_root(
         .collect();
     let file_keys: HashSet<&str> = files.iter().map(|f| f.external_id.as_str()).collect();
 
+    // A track under a failed directory was merely not observed; excluding it
+    // from move/missing reasoning prevents false moves and false missing marks.
+    let suppressed_by_failed_dir = |track: &ScanTrackRef| -> bool {
+        if failed_dir_keys.is_empty() {
+            return false;
+        }
+        match track.file_path.as_deref() {
+            Some(fp) => {
+                let key = lyrion_core::path_key(fp);
+                failed_dir_keys
+                    .iter()
+                    .any(|dir| lyrion_core::path_is_same_or_nested(&key, dir))
+            }
+            // No recorded path: cannot prove it is outside a failed directory.
+            None => true,
+        }
+    };
+
     // Old records not found at their recorded path are move-detection candidates.
-    let candidates: Vec<&ScanTrackRef> = existing
-        .iter()
-        .filter(|t| !file_keys.contains(t.external_id.as_str()))
-        .collect();
+    let candidates: Vec<&ScanTrackRef> = if unknown_traversal_error {
+        Vec::new()
+    } else {
+        existing
+            .iter()
+            .filter(|t| {
+                !file_keys.contains(t.external_id.as_str()) && !suppressed_by_failed_dir(t)
+            })
+            .collect()
+    };
 
     // 2) Move detection: only same-root candidates with a unique fingerprint on
     //    both sides (new files and candidates). Duplicate fingerprints never match.
@@ -257,12 +345,14 @@ pub fn scan_root(
     // 3) Parse each audio file.
     let mut out = empty_outcome(root_id, ScanRootStatus::Running, None);
     out.discovered = files.len() as u64;
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    out.errors = traversal_errors;
+    let mut seen_keys: HashSet<String> = unreadable_keys;
 
     for file in &files {
         if cancel() {
             out.status = ScanRootStatus::Cancelled;
             out.error_message = Some("cancelled".into());
+            out.tracks.clear();
             out.missing_track_ids.clear();
             out.missing_marked = 0;
             return out;
@@ -281,6 +371,15 @@ pub fn scan_root(
             {
                 out.processed += 1;
                 out.skipped += 1;
+                progress(&ScanProgress {
+                    root_id: root_id.to_string(),
+                    phase: ScanPhase::Parse,
+                    discovered: out.discovered,
+                    processed: out.processed,
+                    current_path: Some(lyrion_core::strip_windows_verbatim(
+                        &file.path.to_string_lossy(),
+                    )),
+                });
                 continue;
             }
         }
@@ -348,15 +447,41 @@ pub fn scan_root(
             reason,
             fingerprint,
         ));
+        progress(&ScanProgress {
+            root_id: root_id.to_string(),
+            phase: ScanPhase::Parse,
+            discovered: out.discovered,
+            processed: out.processed,
+            current_path: Some(lyrion_core::strip_windows_verbatim(
+                &file.path.to_string_lossy(),
+            )),
+        });
     }
 
-    // 4) Missing marking only for a fully completed root.
+    // 4) Cancellation observed after the last file still aborts without missing
+    //    marking; missing marking only happens for a fully completed root.
+    if cancel() {
+        out.status = ScanRootStatus::Cancelled;
+        out.error_message = Some("cancelled".into());
+        out.tracks.clear();
+        out.missing_track_ids.clear();
+        out.missing_marked = 0;
+        return out;
+    }
     out.status = ScanRootStatus::Completed;
-    let missing: Vec<String> = existing
-        .iter()
-        .filter(|t| !seen_keys.contains(&t.external_id) && !moved_candidate_ids.contains(&t.id))
-        .map(|t| t.id.clone())
-        .collect();
+    let missing: Vec<String> = if unknown_traversal_error {
+        Vec::new()
+    } else {
+        existing
+            .iter()
+            .filter(|t| {
+                !seen_keys.contains(&t.external_id)
+                    && !moved_candidate_ids.contains(&t.id)
+                    && !suppressed_by_failed_dir(t)
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    };
     out.missing_marked = missing.len() as u64;
     out.missing_track_ids = missing;
     out
@@ -636,6 +761,94 @@ mod tests {
             .unwrap();
         assert_eq!(broken.availability, TrackAvailability::Unsupported);
         assert_eq!(broken.availability_reason.as_deref(), Some("probe_failed"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn progress_reports_traverse_and_parse_phases() {
+        let root = temp_root("progress");
+        write_tone(&root.join("a.wav"));
+        let nested = root.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        write_tone(&nested.join("b.wav"));
+        fs::write(root.join("notes.txt"), b"ignored").unwrap();
+
+        let events = std::sync::Mutex::new(Vec::new());
+        let out = scan_root_with_progress(
+            "r-progress",
+            &root,
+            &[],
+            ScanMode::Incremental,
+            &|| false,
+            &|p| events.lock().unwrap().push(p.clone()),
+        );
+        assert_eq!(out.status, ScanRootStatus::Completed);
+        assert_eq!(out.discovered, 2);
+        assert_eq!(out.processed, 2);
+        let recorded = events.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|p| p.phase == ScanPhase::Traverse && p.discovered == 2));
+        let parse_events: Vec<_> = recorded
+            .iter()
+            .filter(|p| p.phase == ScanPhase::Parse)
+            .collect();
+        assert_eq!(parse_events.len(), 2);
+        assert_eq!(parse_events[0].processed, 1);
+        assert_eq!(parse_events[1].processed, 2);
+        assert!(recorded.iter().all(|p| p.root_id == "r-progress"));
+
+        // Incremental skip must still report parse progress.
+        let existing = existing_from(&out);
+        let skipped_events = std::sync::Mutex::new(Vec::new());
+        let inc = scan_root_with_progress(
+            "r-progress",
+            &root,
+            &existing,
+            ScanMode::Incremental,
+            &|| false,
+            &|p| skipped_events.lock().unwrap().push(p.clone()),
+        );
+        assert_eq!(inc.skipped, 2);
+        let parse_count = skipped_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.phase == ScanPhase::Parse)
+            .count();
+        assert_eq!(parse_count, 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mid_scan_cancel_clears_partial_results_and_never_marks_missing() {
+        let root = temp_root("cancel-partial");
+        write_tone(&root.join("keep.wav"));
+        write_tone(&root.join("also.wav"));
+        write_tone(&root.join("gone.wav"));
+        let first = scan_root("r", &root, &[], ScanMode::Incremental, &|| false);
+        let existing = existing_from(&first);
+        fs::remove_file(root.join("gone.wav")).unwrap();
+
+        // Cancel as soon as the first file has been parsed, so the second loop
+        // iteration observes cancellation while results are still partial.
+        let parsed_any = std::sync::atomic::AtomicBool::new(false);
+        let mid = scan_root_with_progress(
+            "r",
+            &root,
+            &existing,
+            ScanMode::Full,
+            &|| parsed_any.load(Ordering::SeqCst),
+            &|p| {
+                if p.phase == ScanPhase::Parse {
+                    parsed_any.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(mid.status, ScanRootStatus::Cancelled);
+        assert!(mid.tracks.is_empty(), "cancelled scan must drop partial tracks");
+        assert!(mid.missing_track_ids.is_empty());
+        assert_eq!(mid.missing_marked, 0);
         let _ = fs::remove_dir_all(root);
     }
 }

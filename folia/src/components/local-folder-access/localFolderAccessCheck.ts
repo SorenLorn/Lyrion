@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { getStoredBoolean, setStoredBoolean } from '../../stores/storagePrimitives';
 import { getLocalLibraryAvailability } from '../../services/localLibraryAvailability';
+import { isLyrionLibraryActive } from '../../services/lyrionLibraryBridge';
 import type { LocalRootReauthorizeResult } from '../../services/localMusicService';
 
 // src/components/local-folder-access/localFolderAccessCheck.ts
@@ -46,6 +47,11 @@ let checking: Promise<void> | null = null;
 /** Runs the check once per install (and once per run). Never rejects. */
 export const loadLocalFolderAccessCheck = (): Promise<void> => {
     checking ??= (async () => {
+        if (isLyrionLibraryActive()) {
+            // F4-D: Rust / SQLite owns the roots; the Dexie/OPFS handle probe does not apply.
+            useLocalFolderAccessStore.setState({ status: 'none' });
+            return;
+        }
         if (getStoredBoolean(CHECKED_STORAGE_KEY, false) || !getLocalLibraryAvailability().supported) {
             useLocalFolderAccessStore.setState({ status: 'none' });
             return;

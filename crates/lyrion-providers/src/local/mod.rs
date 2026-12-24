@@ -7,4 +7,4 @@ pub mod scanner;
 
 pub use fingerprint::compute_fingerprint;
 pub use metadata::{classify_extension, ExtensionClass};
-pub use scanner::scan_root;
+pub use scanner::{scan_root, scan_root_with_progress, ScanProgress};

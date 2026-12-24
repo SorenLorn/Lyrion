@@ -96,6 +96,49 @@ impl Db {
         })
     }
 
+    /// Remove one library root together with the tracks that belong to it.
+    ///
+    /// Tracks of this root are deleted first (their associations cascade), then
+    /// local albums/artists that are no longer referenced by any remaining track
+    /// or album are pruned. Other roots and their records are untouched. Files on
+    /// disk are never modified.
+    pub fn remove_root(&self, root_id: &str) -> ApiResult<()> {
+        api((|| {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let exists: i64 = tx.query_row(
+                "SELECT count(*) FROM library_roots WHERE id = ?1",
+                [root_id],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Err(DbError::NotFound(format!(
+                    "library root not found: {root_id}"
+                )));
+            }
+            tx.execute(
+                "DELETE FROM tracks WHERE provider_id = 'local' AND library_root_id = ?1",
+                [root_id],
+            )?;
+            tx.execute(
+                "DELETE FROM albums
+                 WHERE provider_id = 'local'
+                   AND NOT EXISTS (SELECT 1 FROM tracks t WHERE t.album_id = albums.id)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM artists
+                 WHERE provider_id = 'local'
+                   AND NOT EXISTS (SELECT 1 FROM track_artists ta WHERE ta.artist_id = artists.id)
+                   AND NOT EXISTS (SELECT 1 FROM album_artists aa WHERE aa.artist_id = artists.id)",
+                [],
+            )?;
+            tx.execute("DELETE FROM library_roots WHERE id = ?1", [root_id])?;
+            tx.commit()?;
+            Ok(())
+        })())
+    }
+
     pub fn list_tracks_for_scan(&self, root_id: &str) -> ApiResult<Vec<ScanTrackRef>> {
         api((|| {
             let conn = self.lock()?;
@@ -140,11 +183,18 @@ impl Db {
                 |r| r.get(0),
             )?;
             if root_exists == 0 {
-                return Err(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+                return Err(DbError::NotFound(format!(
+                    "library root not found: {}",
+                    outcome.root_id
+                )));
             }
 
-            for track in &outcome.tracks {
-                persist_scanned_track(&tx, &outcome.root_id, track, now_ms)?;
+            // Only a fully completed root persists parsed tracks. Cancelled or
+            // failed roots must never leave partial results behind.
+            if outcome.status == ScanRootStatus::Completed {
+                for track in &outcome.tracks {
+                    persist_scanned_track(&tx, &outcome.root_id, track, now_ms)?;
+                }
             }
 
             let mut missing_marked = 0u64;
@@ -270,6 +320,36 @@ impl Db {
                  FROM scan_tasks ORDER BY created_at DESC, id DESC LIMIT 1",
             )?;
             Ok(stmt.query_row([], scan_info_from_row).optional()?)
+        })())
+    }
+
+    /// Converge scan state left behind by an unclean shutdown.
+    ///
+    /// Any persisted `queued`/`running` scan task becomes `failed`, and any root
+    /// still marked `running` becomes `failed`. Returns the number of scan tasks
+    /// updated.
+    pub fn recover_interrupted_scans(&self, now_ms: i64) -> ApiResult<u64> {
+        api((|| {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE library_roots
+                 SET last_scan_status = 'failed',
+                     last_scan_error = COALESCE(last_scan_error, 'scan interrupted by application exit')
+                 WHERE last_scan_status = 'running'",
+                [],
+            )?;
+            let changed = tx.execute(
+                "UPDATE scan_tasks
+                 SET status = 'failed',
+                     error_message = COALESCE(error_message, 'scan interrupted by application exit'),
+                     finished_at = COALESCE(finished_at, ?1),
+                     updated_at = ?1
+                 WHERE status IN ('queued', 'running')",
+                [now_ms],
+            )?;
+            tx.commit()?;
+            Ok(changed as u64)
         })())
     }
 

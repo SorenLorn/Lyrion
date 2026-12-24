@@ -625,6 +625,23 @@ pub struct ScanInfo {
     pub root_results: Vec<ScanRootResult>,
 }
 
+/// Progress payload emitted on `scan:progress`. Advisory UI telemetry only;
+/// `scan_id` lets consumers discard events from stale scans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgressEvent {
+    pub scan_id: Id,
+    pub status: ScanStatus,
+    pub phase: Option<ScanPhase>,
+    pub root_id: Option<Id>,
+    pub root_index: u32,
+    pub root_count: u32,
+    pub discovered: u64,
+    pub processed: u64,
+    pub current_path_hint: Option<String>,
+    pub at_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PlaybackStatus {

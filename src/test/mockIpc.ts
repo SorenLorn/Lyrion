@@ -1,4 +1,4 @@
-import type { IpcBridge, PlayerEventHandlers } from "../lib/ipc";
+import type { IpcBridge, PlayerEventHandlers, ScanEventHandlers } from "../lib/ipc";
 import type {
   BootstrapData,
   DiagnosticsData,
@@ -9,6 +9,7 @@ import type {
   ProviderInfo,
   QueueSnapshot,
   RepeatMode,
+  ScanInfo,
   SettingValues,
 } from "../lib/types";
 
@@ -85,6 +86,7 @@ export interface MockIpcState {
   diagnostics?: DiagnosticsData;
   player?: PlayerStateView;
   queue?: QueueSnapshot;
+  scan?: ScanInfo | null;
 }
 
 export function makePlaybackSnapshot(
@@ -129,6 +131,8 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
   calls: string[];
   emitPlayerEvent(event: keyof PlayerEventHandlers, payload: unknown): void;
   subscriberCount(): number;
+  emitScanEvent(event: keyof ScanEventHandlers, payload: unknown): void;
+  scanSubscriberCount(): number;
 } {
   const state: MockIpcState = {
     bootstrap: overrides.bootstrap ?? makeBootstrapData(),
@@ -138,9 +142,11 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     ...(overrides.diagnostics ? { diagnostics: overrides.diagnostics } : {}),
     ...(overrides.player ? { player: overrides.player } : {}),
     ...(overrides.queue ? { queue: overrides.queue } : {}),
+    ...(overrides.scan !== undefined ? { scan: overrides.scan } : {}),
   };
   const calls: string[] = [];
   const subscribers = new Set<PlayerEventHandlers>();
+  const scanSubscribers = new Set<ScanEventHandlers>();
   const playerSnapshot = (): PlaybackStateSnapshot =>
     state.player?.playback ?? makeIdleSnapshot();
   const playerView = (): PlayerStateView =>
@@ -173,6 +179,14 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     libraryListRoots: () => {
       calls.push("library_list_roots");
       return Promise.resolve(state.roots);
+    },
+    libraryAddRoot: (path) => {
+      calls.push("library_add_root");
+      return Promise.reject({ code: "VALIDATION", message: "mock add root", retryable: false });
+    },
+    libraryRemoveRoot: (rootId) => {
+      calls.push("library_remove_root");
+      return Promise.resolve();
     },
     libraryListTracks: () => {
       calls.push("library_list_tracks");
@@ -331,5 +345,35 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       }
     },
     subscriberCount: () => subscribers.size,
+    scanStart: () => {
+      calls.push("scan_start");
+      return Promise.reject({ code: "VALIDATION", message: "mock scan start", retryable: false });
+    },
+    scanCancel: (scanId) => {
+      calls.push("scan_cancel");
+      return Promise.resolve();
+    },
+    scanGet: (scanId) => {
+      calls.push("scan_get");
+      return Promise.resolve(state.scan ?? null);
+    },
+    scanLatest: () => {
+      calls.push("scan_latest");
+      return Promise.resolve(state.scan ?? null);
+    },
+    subscribeScanEvents: async (handlers) => {
+      calls.push("scan:subscribe");
+      scanSubscribers.add(handlers);
+      return () => {
+        scanSubscribers.delete(handlers);
+      };
+    },
+    emitScanEvent: (event, payload) => {
+      for (const subscriber of scanSubscribers) {
+        const handler = subscriber[event] as ((value: unknown) => void) | undefined;
+        handler?.(payload);
+      }
+    },
+    scanSubscriberCount: () => scanSubscribers.size,
   };
 }

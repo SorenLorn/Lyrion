@@ -1,4 +1,5 @@
 import { isLocalLibraryAutoScanSupported } from '../../../../../services/localLibraryAutoScan';
+import { isLyrionLibraryActive } from '../../../../../services/lyrionLibraryBridge';
 import { option, type SettingsGroupDef } from '../../kit';
 
 // src/components/modal/settings/pages/localLibrary/options.ts
@@ -8,7 +9,11 @@ import { option, type SettingsGroupDef } from '../../kit';
 export const FILL: SettingsGroupDef = { id: 'localLibraryOnlineFill', titleKey: 'options.localLibraryOnlineFill' };
 export const LYRICS: SettingsGroupDef = { id: 'localLibraryLyrics', titleKey: 'options.localLibraryLyrics' };
 // Drawn only where the browser can watch a folder (FolderWatchGroup).
-export const WATCH: SettingsGroupDef = { id: 'localLibraryWatch', titleKey: 'options.localLibraryWatch', available: isLocalLibraryAutoScanSupported };
+export const WATCH: SettingsGroupDef = {
+    id: 'localLibraryWatch',
+    titleKey: 'options.localLibraryWatch',
+    available: () => isLyrionLibraryActive() || isLocalLibraryAutoScanSupported(),
+};
 export const IGNORE: SettingsGroupDef = { id: 'localLibraryIgnoreRules', titleKey: 'options.localLibraryIgnoreRules' };
 
 export const O = {

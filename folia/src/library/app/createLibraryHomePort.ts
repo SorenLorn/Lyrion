@@ -7,7 +7,14 @@ import { translateHomeMessage } from '../core/home/homeSources';
 import { importFolder, resyncAllFolders, LOCAL_MUSIC_SCAN_PROGRESS_EVENT } from '../../services/localMusicService';
 import { getLocalLibraryAvailability } from '../../services/localLibraryAvailability';
 import { requestFoliaPlaylistImport } from '../../components/folia-playlists/foliaPlaylistDialogStore';
-import { isLyrionLibraryActive } from '../../services/lyrionLibraryBridge';
+import {
+    addLyrionRoot,
+    getLyrionLibraryRoots,
+    isLyrionLibraryActive,
+    refreshLyrionRoots,
+    startLyrionScan,
+    subscribeLyrionScanEvents,
+} from '../../services/lyrionLibraryBridge';
 import { useOnlineProviderAccountStore } from '../../stores/useOnlineProviderAccountStore';
 import { selectProviderPersonalFm, usePersonalFmModeStore } from '../../stores/usePersonalFmModeStore';
 import { isSamePersonalFmSelection, normalizePersonalFmSelection, toPersonalFmRequestOptions } from '../../services/onlineMusic/fmModes';
@@ -28,6 +35,15 @@ import {
 
 type HomePortSurface = Pick<HomeSurfaceProps, 'localSongs' | 'onRefreshLocalSongs' | 'onStatusMessage' | 'onPlaySong'>;
 
+// F4-D: Tauri folder picker. Returns null when the user cancels.
+async function pickLocalFolderPath(): Promise<string | null> {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const selected = await open({ directory: true, multiple: false });
+    if (typeof selected === 'string') return selected;
+    if (Array.isArray(selected)) return selected[0] ?? null;
+    return null;
+}
+
 export const createLibraryHomePort = (getSurface: () => HomePortSurface): LibraryHomePort => {
     // A later card click supersedes both catalogue loading and songs from the earlier click.
     let personalFmRequest = 0;
@@ -39,13 +55,19 @@ export const createLibraryHomePort = (getSurface: () => HomePortSurface): Librar
         localAvailability: () => getLocalLibraryAvailability(),
         importFolder: async () => {
             if (isLyrionLibraryActive()) {
-                throw new Error('Local folder import is not available while Lyrion owns the library');
+                // F4-D: Rust owns the folder + scan; Folia only asks for a path.
+                const path = await pickLocalFolderPath();
+                if (!path) return 0;
+                const root = await addLyrionRoot(path);
+                await startLyrionScan([root.id]);
+                return 0;
             }
             return (await importFolder()).length;
         },
         resyncAllFolders: async () => {
             if (isLyrionLibraryActive()) {
-                // F4-A: no Dexie scan; refreshing re-reads the Rust library instead.
+                const roots = await refreshLyrionRoots();
+                if (roots.length > 0) await startLyrionScan(null);
                 await getSurface().onRefreshLocalSongs();
                 return 0;
             }
@@ -58,6 +80,45 @@ export const createLibraryHomePort = (getSurface: () => HomePortSurface): Librar
         },
         refreshLocalSongs: () => getSurface().onRefreshLocalSongs(),
         subscribeScanProgress: (listener) => {
+            if (isLyrionLibraryActive()) {
+                const toProgress = (
+                    status: string,
+                    rootId: string | null,
+                    discovered: number,
+                    processed: number,
+                    currentPathHint: string | null,
+                ): LibraryHomeScanProgress => {
+                    const root = rootId ? getLyrionLibraryRoots().find(item => item.id === rootId) : undefined;
+                    return {
+                        active: status === 'queued' || status === 'running',
+                        folderName: root ? (root.displayName || root.path) : (currentPathHint ?? ''),
+                        totalSongs: discovered,
+                        completedSongs: processed,
+                    };
+                };
+                return subscribeLyrionScanEvents({
+                    state: payload => {
+                        if (!payload || typeof payload.id !== 'string') return;
+                        listener(toProgress(
+                            payload.status,
+                            payload.rootIds[0] ?? null,
+                            payload.discovered,
+                            payload.processed,
+                            payload.currentPathHint,
+                        ));
+                    },
+                    progress: payload => {
+                        if (!payload || typeof payload.scanId !== 'string') return;
+                        listener(toProgress(
+                            payload.status,
+                            payload.rootId,
+                            payload.discovered,
+                            payload.processed,
+                            payload.currentPathHint,
+                        ));
+                    },
+                });
+            }
             const handleScanProgress = (event: Event) => {
                 listener((event as CustomEvent<LibraryHomeScanProgress>).detail ?? null);
             };

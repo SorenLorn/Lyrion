@@ -32,3 +32,4 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 tokio.workspace = true
 crossbeam-channel.workspace = true
+uuid.workspace = true

@@ -338,3 +338,111 @@ describe("createLibraryAdapter", () => {
     });
   });
 });
+
+describe("F4-D scan and root management", () => {
+  it("subscribes to scan events and detaches on unsubscribe", async () => {
+    const base = makeMockIpc();
+    const adapter = createLibraryAdapter(base);
+    const states: unknown[] = [];
+    const progresses: unknown[] = [];
+    const unsubscribe = await adapter.subscribeScanEvents({
+      state: payload => states.push(payload),
+      progress: payload => progresses.push(payload),
+    });
+    expect(base.scanSubscriberCount()).toBe(1);
+
+    const statePayload = { id: "scan-1", status: "running" };
+    base.emitScanEvent("state", statePayload);
+    base.emitScanEvent("progress", { scanId: "scan-1", processed: 3 });
+    expect(states).toEqual([statePayload]);
+    expect(progresses).toEqual([{ scanId: "scan-1", processed: 3 }]);
+
+    unsubscribe();
+    expect(base.scanSubscriberCount()).toBe(0);
+    base.emitScanEvent("state", { id: "scan-2" });
+    expect(states).toHaveLength(1);
+  });
+
+  it("normalizes a scan subscription rejection into the ApiError contract", async () => {
+    const base = makeMockIpc();
+    const bridge = {
+      ...base,
+      subscribeScanEvents: async () => {
+        throw "listen failed";
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    await expect(adapter.subscribeScanEvents({})).rejects.toMatchObject({
+      code: "INTERNAL",
+      message: "listen failed",
+      retryable: false,
+    });
+  });
+
+  it("passes root ids and mode through scanStart while null-coalescing omissions", async () => {
+    const base = makeMockIpc();
+    const args: Array<[unknown, unknown]> = [];
+    const bridge = {
+      ...base,
+      scanStart: async (rootIds?: string[] | null, mode?: string | null) => {
+        args.push([rootIds ?? null, mode ?? null]);
+        return {} as never;
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    await adapter.startScan();
+    await adapter.startScan([], "full");
+    await adapter.startScan(["root-1"], null);
+    expect(args).toEqual([
+      [null, null],
+      [[], "full"],
+      [["root-1"], null],
+    ]);
+  });
+
+  it("rejects empty ids for root and scan mutations before hitting the bridge", async () => {
+    const base = makeMockIpc();
+    const adapter = createLibraryAdapter(base);
+    const callsBefore = base.calls.length;
+    await expect(adapter.addRoot("   ")).rejects.toMatchObject({ code: "VALIDATION" });
+    await expect(adapter.removeRoot("")).rejects.toMatchObject({ code: "VALIDATION" });
+    await expect(adapter.cancelScan(" ")).rejects.toMatchObject({ code: "VALIDATION" });
+    await expect(adapter.getScan("")).rejects.toMatchObject({ code: "VALIDATION" });
+    expect(base.calls.length).toBe(callsBefore);
+  });
+
+  it("trims ids for root and scan commands and delegates latestScan", async () => {
+    const base = makeMockIpc();
+    const passed: Array<[string, unknown]> = [];
+    const bridge = {
+      ...base,
+      libraryAddRoot: async (path: string) => {
+        passed.push(["add", path]);
+        return {} as never;
+      },
+      libraryRemoveRoot: async (rootId: string) => {
+        passed.push(["remove", rootId]);
+      },
+      scanCancel: async (scanId: string) => {
+        passed.push(["cancel", scanId]);
+      },
+      scanGet: async (scanId: string) => {
+        passed.push(["get", scanId]);
+        return null;
+      },
+    };
+    const adapter = createLibraryAdapter(bridge);
+    await adapter.addRoot("  C:/Music  ");
+    await adapter.removeRoot(" root-1 ");
+    await adapter.cancelScan(" scan-1 ");
+    await adapter.getScan(" scan-1 ");
+    expect(await adapter.latestScan()).toBeNull();
+    expect(passed).toEqual([
+      ["add", "C:/Music"],
+      ["remove", "root-1"],
+      ["cancel", "scan-1"],
+      ["get", "scan-1"],
+    ]);
+    expect(base.calls).toContain("scan_latest");
+  });
+});

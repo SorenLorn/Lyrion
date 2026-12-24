@@ -7,6 +7,7 @@ import {
 } from '../services/localLibraryAutoScan';
 import type { LocalLibraryAutoScanState } from '../types/localLibraryWatch';
 import { isLyrionPlaybackActive } from '../services/lyrionPlaybackBridge';
+import { isLyrionLibraryActive } from '../services/lyrionLibraryBridge';
 
 // src/hooks/useLocalLibraryAutoScan.ts
 // Mounts the local-library folder watcher for the app's lifetime, and exposes its state to the
@@ -15,7 +16,8 @@ import { isLyrionPlaybackActive } from '../services/lyrionPlaybackBridge';
 /** Call once, from the app root. */
 export const useLocalLibraryAutoScan = (): void => {
     useEffect(() => {
-        if (isLyrionPlaybackActive()) {
+        if (isLyrionPlaybackActive() || isLyrionLibraryActive()) {
+            // F4-D: Rust owns scanning; the FileSystemObserver watcher is browser-only.
             return;
         }
         startLocalLibraryAutoScan();

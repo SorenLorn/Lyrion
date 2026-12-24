@@ -199,11 +199,14 @@ export const clearCacheByCategory = async (category: CacheCategory): Promise<voi
 };
 
 export const saveLocalSong = async (song: LocalSong): Promise<void> => {
+  // F4-D: Rust / SQLite is the library authority in Tauri mode; Dexie is not written.
+  if (isLyrionLibraryActive()) return;
   await ensureLocalLibraryInitialized();
   await assignImportedSongs([song]);
 };
 
 export const saveLocalSongs = async (songs: LocalSong[]): Promise<void> => {
+  if (isLyrionLibraryActive()) return;
   await ensureLocalLibraryInitialized();
   await assignImportedSongs(songs);
 };
@@ -255,6 +258,7 @@ export const getLocalSong = async (id: string): Promise<LocalSong | undefined> =
 };
 
 export const deleteLocalSong = async (id: string): Promise<void> => {
+  if (isLyrionLibraryActive()) return;
   try {
     await deleteSongAssignment(id);
   } catch (error) {
@@ -263,6 +267,7 @@ export const deleteLocalSong = async (id: string): Promise<void> => {
 };
 
 export const deleteLocalSongs = async (ids: string[]): Promise<void> => {
+  if (isLyrionLibraryActive()) return;
   try {
     await deleteSongAssignments(ids);
   } catch (error) {

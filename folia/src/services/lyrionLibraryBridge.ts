@@ -1,6 +1,6 @@
 /**
- * F4-A / F4-B: runtime registration point between the Lyrion library adapter
- * and Folia's original local-library UI.
+ * F4-A / F4-B / F4-D: runtime registration point between the Lyrion library
+ * adapter and Folia's original local-library UI.
  *
  * Folia hooks/components call these helpers instead of reading Dexie's
  * `local_music` / entity tables as library authority. When the runtime is not
@@ -9,6 +9,13 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { FoliaAlbum, FoliaArtist } from '../../../src/adapters/lyrion/libraryAdapter';
+import type { ScanEventHandlers } from '../../../src/lib/ipc';
+import type {
+  LibraryRoot,
+  ScanInfo,
+  ScanMode,
+  ScanProgressEvent,
+} from '../../../src/lib/types';
 import type { LibraryArtistAlbum } from '../library/core/artist/artist.contract';
 import type { LocalSong, SongResult } from '../types';
 
@@ -26,6 +33,11 @@ export interface LyrionLibrarySnapshot {
   albums: readonly FoliaAlbum[];
   artists: readonly FoliaArtist[];
   error: LyrionLibraryError | null;
+  /** F4-D: Rust-managed local roots and the latest scan task state. */
+  roots: readonly LibraryRoot[];
+  scan: ScanInfo | null;
+  scanning: boolean;
+  scanProgress: ScanProgressEvent | null;
 }
 
 /** Album detail + tracks loaded through `library_get_album` / `library_get_album_tracks`. */
@@ -34,7 +46,7 @@ export interface LyrionAlbumResult {
   songs: SongResult[];
 }
 
-/** Artist detail + top songs + albums loaded through `library_get_artist` / `library_get_artist_tracks`. */
+/** Artist detail + relative albums loaded through `library_get_artist` / `library_get_artist_tracks`. */
 export interface LyrionArtistResult {
   detail: FoliaArtist;
   topSongs: SongResult[];
@@ -47,14 +59,25 @@ export interface LyrionLibraryRuntime {
   loadSongs(options?: { force?: boolean }): Promise<LocalSong[]>;
   loadAlbum(albumId: string): Promise<LyrionAlbumResult>;
   loadArtist(artistId: string): Promise<LyrionArtistResult>;
+  refreshRoots(): Promise<LibraryRoot[]>;
+  addRoot(path: string): Promise<LibraryRoot>;
+  removeRoot(rootId: string): Promise<void>;
+  startScan(rootIds?: string[] | null, mode?: ScanMode | null): Promise<ScanInfo>;
+  cancelScan(scanId?: string | null): Promise<void>;
+  /** Local scan event subscription (dispatched by the runtime's single IPC listener). */
+  subscribeScanEvents(handlers: ScanEventHandlers): () => void;
 }
 
-const EMPTY_SNAPSHOT: LyrionLibrarySnapshot = {
+export const EMPTY_SNAPSHOT: LyrionLibrarySnapshot = {
   status: 'idle',
   songs: [],
   albums: [],
   artists: [],
   error: null,
+  roots: [],
+  scan: null,
+  scanning: false,
+  scanProgress: null,
 };
 
 let activeRuntime: LyrionLibraryRuntime | null = null;
@@ -148,7 +171,72 @@ export function useLyrionLibraryError(): LyrionLibraryError | null {
   return useSyncExternalStore(subscribeLyrionLibrary, getLyrionLibraryError, () => null);
 }
 
-/** Reactive library snapshot (tracks + albums + artists); empty outside Tauri. */
+/** Reactive library snapshot (tracks + albums + artists + roots + scan); empty outside Tauri. */
 export function useLyrionLibrarySnapshot(): LyrionLibrarySnapshot {
   return useSyncExternalStore(subscribeLyrionLibrary, getLyrionLibrarySnapshot, () => EMPTY_SNAPSHOT);
+}
+
+function requireRuntime(): LyrionLibraryRuntime {
+  if (!activeRuntime) {
+    throw new Error('Lyrion library runtime is not active');
+  }
+  return activeRuntime;
+}
+
+export function getLyrionLibraryRoots(): readonly LibraryRoot[] {
+  return activeRuntime?.getSnapshot().roots ?? EMPTY_SNAPSHOT.roots;
+}
+
+export function useLyrionLibraryRoots(): readonly LibraryRoot[] {
+  return useSyncExternalStore(subscribeLyrionLibrary, getLyrionLibraryRoots, () => EMPTY_SNAPSHOT.roots);
+}
+
+const EMPTY_SCAN_STATE: Pick<LyrionLibrarySnapshot, 'scan' | 'scanning' | 'scanProgress'> = {
+  scan: null,
+  scanning: false,
+  scanProgress: null,
+};
+
+// `useSyncExternalStore` requires a stable snapshot identity between commits.
+let cachedScanSource: LyrionLibrarySnapshot | null = null;
+let cachedScanState: Pick<LyrionLibrarySnapshot, 'scan' | 'scanning' | 'scanProgress'> = EMPTY_SCAN_STATE;
+
+export function getLyrionScanState(): Pick<LyrionLibrarySnapshot, 'scan' | 'scanning' | 'scanProgress'> {
+  const snapshot = activeRuntime?.getSnapshot() ?? EMPTY_SNAPSHOT;
+  if (snapshot !== cachedScanSource) {
+    cachedScanSource = snapshot;
+    cachedScanState = { scan: snapshot.scan, scanning: snapshot.scanning, scanProgress: snapshot.scanProgress };
+  }
+  return cachedScanState;
+}
+
+export function useLyrionScanState(): Pick<LyrionLibrarySnapshot, 'scan' | 'scanning' | 'scanProgress'> {
+  return useSyncExternalStore(subscribeLyrionLibrary, getLyrionScanState, () => EMPTY_SCAN_STATE);
+}
+
+export function refreshLyrionRoots(): Promise<LibraryRoot[]> {
+  return activeRuntime ? activeRuntime.refreshRoots() : Promise.resolve([]);
+}
+
+export function addLyrionRoot(path: string): Promise<LibraryRoot> {
+  return Promise.resolve().then(() => requireRuntime().addRoot(path));
+}
+
+export function removeLyrionRoot(rootId: string): Promise<void> {
+  return Promise.resolve().then(() => requireRuntime().removeRoot(rootId));
+}
+
+export function startLyrionScan(
+  rootIds?: string[] | null,
+  mode?: ScanMode | null,
+): Promise<ScanInfo> {
+  return Promise.resolve().then(() => requireRuntime().startScan(rootIds ?? null, mode ?? null));
+}
+
+export function cancelLyrionScan(scanId?: string | null): Promise<void> {
+  return Promise.resolve().then(() => requireRuntime().cancelScan(scanId ?? null));
+}
+
+export function subscribeLyrionScanEvents(handlers: ScanEventHandlers): () => void {
+  return activeRuntime ? activeRuntime.subscribeScanEvents(handlers) : () => {};
 }

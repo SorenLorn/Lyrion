@@ -6,7 +6,12 @@
  * the only library authority: Folia never reads IndexedDB or the file system
  * for library data once the Lyrion runtime is installed.
  */
-import { ipc, type IpcBridge } from "../../lib/ipc";
+import {
+  ipc,
+  type IpcBridge,
+  type ScanEventHandlers,
+  type ScanUnsubscribe,
+} from "../../lib/ipc";
 import type {
   AlbumDetail,
   AlbumQuery,
@@ -23,6 +28,8 @@ import type {
   PlaylistSummary,
   PlaylistTrackItem,
   ProviderInfo,
+  ScanInfo,
+  ScanMode,
   TrackDetail,
   TrackQuery,
   TrackSummary,
@@ -133,6 +140,13 @@ export interface ListAllTracksOptions {
 
 export interface LibraryAdapter {
   listRoots(): Promise<LibraryRoot[]>;
+  addRoot(path: string): Promise<LibraryRoot>;
+  removeRoot(rootId: Id): Promise<void>;
+  startScan(rootIds?: Id[] | null, mode?: ScanMode | null): Promise<ScanInfo>;
+  cancelScan(scanId: Id): Promise<void>;
+  getScan(scanId: Id): Promise<ScanInfo | null>;
+  latestScan(): Promise<ScanInfo | null>;
+  subscribeScanEvents(handlers: ScanEventHandlers): Promise<ScanUnsubscribe>;
   listProviders(): Promise<ProviderInfo[]>;
   listTracks(query: TrackQuery): Promise<Page<TrackSummary>>;
   /**
@@ -407,6 +421,14 @@ export function mapArtistToFoliaArtist(artist: ArtistSummary | ArtistDetail): Fo
   };
 }
 
+function rejectValidation(message: string): Promise<never> {
+  return Promise.reject({
+    code: "VALIDATION",
+    message,
+    retryable: false,
+  });
+}
+
 function normalizeCall<T>(operation: () => Promise<T>): Promise<T> {
   return Promise.resolve()
     .then(operation)
@@ -530,6 +552,38 @@ export function createLibraryAdapter(
 
   return {
     listRoots: () => normalizeCall(() => bridge.libraryListRoots()),
+    addRoot: (path) => {
+      if (!isNonEmptyString(path)) {
+        return rejectValidation("Root path must not be empty");
+      }
+      return normalizeCall(() => bridge.libraryAddRoot(path.trim()));
+    },
+    removeRoot: (rootId) => {
+      if (!isNonEmptyString(rootId)) {
+        return rejectValidation("rootId must not be empty");
+      }
+      return normalizeCall(() => bridge.libraryRemoveRoot(rootId.trim()));
+    },
+    startScan: (rootIds, mode) => {
+      // Rust owns validation of empty root id lists and defaults `mode` to
+      // incremental; pass the caller's intent through unchanged.
+      return normalizeCall(() => bridge.scanStart(rootIds ?? null, mode ?? null));
+    },
+    cancelScan: (scanId) => {
+      if (!isNonEmptyString(scanId)) {
+        return rejectValidation("scanId must not be empty");
+      }
+      return normalizeCall(() => bridge.scanCancel(scanId.trim()));
+    },
+    getScan: (scanId) => {
+      if (!isNonEmptyString(scanId)) {
+        return rejectValidation("scanId must not be empty");
+      }
+      return normalizeCall(() => bridge.scanGet(scanId.trim()));
+    },
+    latestScan: () => normalizeCall(() => bridge.scanLatest()),
+    subscribeScanEvents: (handlers) =>
+      normalizeCall(() => bridge.subscribeScanEvents(handlers)),
     listProviders: () => normalizeCall(() => bridge.providersList()),
     listTracks: async (query) => (await readTrackPage(bridge, query)).page,
     listAllTracks: (query = {}, callOptions = {}) =>

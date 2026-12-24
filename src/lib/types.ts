@@ -290,6 +290,20 @@ export interface ScanInfo {
   rootResults: ScanRootResult[];
 }
 
+/** High-frequency scan progress payload from `scan:progress` (F4-D). */
+export interface ScanProgressEvent {
+  scanId: Id;
+  status: ScanStatus;
+  phase: ScanPhase;
+  rootId: Id | null;
+  rootIndex: number;
+  rootCount: number;
+  discovered: number;
+  processed: number;
+  currentPathHint: string | null;
+  atUnixMs: number;
+}
+
 export type PlaybackStatus =
   | "idle"
   | "loading"

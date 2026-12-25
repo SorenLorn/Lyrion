@@ -732,11 +732,40 @@ pub struct QueueContext {
     pub id: Option<Id>,
 }
 
+/// Stable queue-entry identity (opaque string, unique within one queue
+/// snapshot, never reused within a `QueueModel` instance).
+///
+/// A queue may contain the same `TrackSummary.id` more than once, so queue
+/// edits target entries by this identity and never by `track_id` alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct QueueItemId(String);
+
+impl QueueItemId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for QueueItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSnapshot {
     pub revision: u64,
     pub current_index: Option<u32>,
+    /// Entry identities aligned with `items`: `item_ids[i]` belongs to
+    /// `items[i]`. Every snapshot constructor must keep the lengths and order
+    /// aligned.
+    pub item_ids: Vec<QueueItemId>,
     pub items: Vec<TrackSummary>,
     pub context: Option<QueueContext>,
     pub repeat: RepeatMode,
@@ -748,6 +777,7 @@ impl QueueSnapshot {
         Self {
             revision: 0,
             current_index: None,
+            item_ids: Vec::new(),
             items: Vec::new(),
             context: None,
             repeat: RepeatMode::Off,
@@ -1133,6 +1163,55 @@ mod tests {
             serde_json::to_value(TrackAvailabilityFilter::Playable).unwrap(),
             json!("playable")
         );
+    }
+
+    #[test]
+    fn queue_snapshot_contract_includes_aligned_item_ids() {
+        assert!(QueueSnapshot::empty().item_ids.is_empty());
+
+        let first = TrackSummary {
+            id: "t1".into(),
+            provider_id: Some("local".into()),
+            title: "Song".into(),
+            artist_display: "Artist".into(),
+            artists: vec!["Artist".into()],
+            album_id: None,
+            album_title: None,
+            track_no: Some(1),
+            disc_no: Some(1),
+            duration_ms: Some(1234),
+            year: Some(2026),
+            format: Some("flac".into()),
+            cover_key: None,
+            availability: TrackAvailability::Playable,
+            availability_reason: None,
+            is_local: true,
+        };
+        let mut second = first.clone();
+        second.id = "t2".into();
+        let queue = QueueSnapshot {
+            revision: 9,
+            current_index: Some(1),
+            item_ids: vec![QueueItemId::new("qi-1"), QueueItemId::new("qi-2")],
+            items: vec![first, second],
+            context: Some(QueueContext {
+                context_type: QueueContextType::Library,
+                id: None,
+            }),
+            repeat: RepeatMode::All,
+            shuffle: true,
+        };
+
+        let value = serde_json::to_value(&queue).unwrap();
+        assert_eq!(value["itemIds"], json!(["qi-1", "qi-2"]));
+        assert_eq!(value["items"][0]["id"], json!("t1"));
+        assert_eq!(value["items"][1]["id"], json!("t2"));
+        assert_eq!(value["itemIds"].as_array().unwrap().len(), 2);
+        assert_eq!(value["items"].as_array().unwrap().len(), 2);
+        let roundtrip: QueueSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, queue);
+        assert_eq!(roundtrip.item_ids[1].as_str(), "qi-2");
+        assert_eq!(QueueItemId::new("qi-7").to_string(), "qi-7");
     }
 
     #[test]

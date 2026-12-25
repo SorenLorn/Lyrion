@@ -57,6 +57,7 @@ export function makeBootstrapData(overrides: Partial<BootstrapData> = {}): Boots
     queue: {
       revision: 0,
       currentIndex: null,
+      itemIds: [],
       items: [],
       context: null,
       repeat: "off",
@@ -112,14 +113,20 @@ export function makePlaybackSnapshot(
 }
 
 export function makeQueueSnapshot(overrides: Partial<QueueSnapshot> = {}): QueueSnapshot {
+  const { items = [], itemIds, ...rest } = overrides;
+  const resolvedItemIds =
+    itemIds && itemIds.length === items.length
+      ? itemIds
+      : items.map((_, index) => `qi-${index + 1}`);
   return {
     revision: 0,
     currentIndex: null,
-    items: [],
+    itemIds: resolvedItemIds,
+    items,
     context: null,
     repeat: "off",
     shuffle: false,
-    ...overrides,
+    ...rest,
   };
 }
 
@@ -155,6 +162,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       queue: state.queue ?? {
         revision: 0,
         currentIndex: null,
+        itemIds: [],
         items: [],
         context: null,
         repeat: "off",
@@ -250,6 +258,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
         state.queue ?? {
           revision: 0,
           currentIndex: null,
+          itemIds: [],
           items: [],
           context: null,
           repeat: "off",
@@ -303,6 +312,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
         state.queue ?? {
           revision: 0,
           currentIndex: null,
+          itemIds: [],
           items: [],
           context: null,
           repeat: mode,
@@ -316,6 +326,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
         state.queue ?? {
           revision: 0,
           currentIndex: null,
+          itemIds: [],
           items: [],
           context: null,
           repeat: "off",
@@ -330,6 +341,14 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     playerSetQueue: (trackIds, context, startIndex, autoplay) => {
       calls.push("player_set_queue");
       return Promise.resolve(playerView());
+    },
+    playerRemoveQueueItem: (queueItemId, expectedRevision) => {
+      calls.push("player_remove_queue_item");
+      return Promise.resolve(playerView().queue);
+    },
+    playerMoveQueueItem: (queueItemId, toIndex, expectedRevision) => {
+      calls.push("player_move_queue_item");
+      return Promise.resolve(playerView().queue);
     },
     subscribePlayerEvents: async (handlers) => {
       calls.push("player:subscribe");

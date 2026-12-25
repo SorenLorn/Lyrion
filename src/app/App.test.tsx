@@ -58,6 +58,7 @@ describe("App M1 bootstrap shell", () => {
         queue: {
           revision: 0,
           currentIndex: null,
+          itemIds: [],
           items: [],
           context: null,
           repeat: "off",

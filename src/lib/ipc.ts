@@ -35,6 +35,7 @@ import type {
   PlaylistTrackItem,
   ProviderInfo,
   QueueContext,
+  QueueItemId,
   QueueSnapshot,
   RepeatMode,
   ScanInfo,
@@ -138,6 +139,15 @@ export interface IpcBridge {
     startIndex?: number,
     autoplay?: boolean,
   ): Promise<PlayerStateView>;
+  playerRemoveQueueItem(
+    queueItemId: QueueItemId,
+    expectedRevision: number,
+  ): Promise<QueueSnapshot>;
+  playerMoveQueueItem(
+    queueItemId: QueueItemId,
+    toIndex: number,
+    expectedRevision: number,
+  ): Promise<QueueSnapshot>;
   playerListOutputDevices(): Promise<Array<{ id: string | null; name: string }>>;
   /**
    * Unified subscription entry for all `player:*` events. Returns one
@@ -223,6 +233,17 @@ function realBridge(): IpcBridge {
         context: context ?? null,
         startIndex: startIndex ?? 0,
         autoplay: autoplay ?? true,
+      }),
+    playerRemoveQueueItem: (queueItemId, expectedRevision) =>
+      invoke<QueueSnapshot>("player_remove_queue_item", {
+        queueItemId,
+        expectedRevision,
+      }),
+    playerMoveQueueItem: (queueItemId, toIndex, expectedRevision) =>
+      invoke<QueueSnapshot>("player_move_queue_item", {
+        queueItemId,
+        toIndex,
+        expectedRevision,
       }),
     playerListOutputDevices: () =>
       invoke<Array<{ id: string | null; name: string }>>("player_list_output_devices"),
@@ -366,6 +387,10 @@ export const ipc: IpcBridge = {
   playerSetShuffle: (shuffle) => currentBridge().playerSetShuffle(shuffle),
   playerSetQueue: (trackIds, context, startIndex, autoplay) =>
     currentBridge().playerSetQueue(trackIds, context, startIndex, autoplay),
+  playerRemoveQueueItem: (queueItemId, expectedRevision) =>
+    currentBridge().playerRemoveQueueItem(queueItemId, expectedRevision),
+  playerMoveQueueItem: (queueItemId, toIndex, expectedRevision) =>
+    currentBridge().playerMoveQueueItem(queueItemId, toIndex, expectedRevision),
   playerListOutputDevices: () => currentBridge().playerListOutputDevices(),
   subscribePlayerEvents: (handlers) => currentBridge().subscribePlayerEvents(handlers),
   scanStart: (rootIds, mode) => currentBridge().scanStart(rootIds, mode),

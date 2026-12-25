@@ -8,7 +8,13 @@ import { applyQueueBatchOperation as transformQueueBatch } from '../../../utils/
 import { moveQueueItem, moveQueueItemToNext } from '../../../utils/queueReorder';
 import { refreshPrefetchAfterQueueEdit } from '../../../services/prefetchService';
 import type { AudioQualityPreference, MediaId } from '../../../types/onlineMusic';
-import { isLyrionPlaybackActive } from '../../../services/lyrionPlaybackBridge';
+import {
+    isLyrionPlaybackActive,
+    lyrionMoveQueueItem,
+    lyrionRefreshPlayback,
+    lyrionRemoveQueueItem,
+    lyrionResolveQueueEditTarget,
+} from '../../../services/lyrionPlaybackBridge';
 import type { QueueBatchAction } from '../../command-palette/queueQuery';
 import { setStatusMessage as setStatusMsg } from '../../../stores/useStatusMessageStore';
 import { setPlayQueue } from '../../../stores/usePlaybackStore';
@@ -72,6 +78,16 @@ export const createQueueMutations = ({
         });
     };
 
+    const showQueueChangedAndRefresh = () => {
+        setStatusMsg({
+            type: 'info',
+            text: 'Queue has changed; refreshing',
+            channel: 'queue-edit',
+            durationMs: 1600,
+        });
+        void lyrionRefreshPlayback().catch(() => {});
+    };
+
     // 所有就地编辑（播放页队列页、命令面板、墙面工具的队列浮岛）都经这里：写 store、持久化，正在播放那首前后的
     // 预取窗口变了就重新预取（prefetchService.refreshPrefetchAfterQueueEdit；编辑前的队列就是这一份 playQueue）。
     const updateQueueOrder = (nextQueue: SongResult[]) => {
@@ -85,11 +101,29 @@ export const createQueueMutations = ({
     };
 
     const removeQueueSong = (index: number) => {
+        if (isLyrionPlaybackActive()) {
+            const target = lyrionResolveQueueEditTarget(playQueue, index);
+            if (!target) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            void lyrionRemoveQueueItem(target.queueItemId, target.expectedRevision).catch(() => {});
+            return;
+        }
         updateQueueOrder(playQueue.filter((_, songIndex) => songIndex !== index));
     };
 
     const moveQueueSongToEnd = (index: number) => {
         if (index < 0 || index >= playQueue.length - 1) return;
+        if (isLyrionPlaybackActive()) {
+            const target = lyrionResolveQueueEditTarget(playQueue, index);
+            if (!target) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            void lyrionMoveQueueItem(target.queueItemId, playQueue.length - 1, target.expectedRevision).catch(() => {});
+            return;
+        }
         const nextQueue = [...playQueue];
         const [song] = nextQueue.splice(index, 1);
         nextQueue.push(song);
@@ -97,6 +131,28 @@ export const createQueueMutations = ({
     };
 
     const moveQueueSongToNext = (index: number) => {
+        if (isLyrionPlaybackActive()) {
+            const currentIndex = queueIndexOf(playQueue, currentSong);
+            const targetIndex = currentIndex + 1;
+            if (
+                !Number.isInteger(index) ||
+                index < 0 ||
+                index >= playQueue.length ||
+                index === currentIndex ||
+                index === targetIndex
+            ) {
+                return;
+            }
+            const to = index < targetIndex ? targetIndex - 1 : targetIndex;
+            if (to < 0 || to >= playQueue.length || to === index) return;
+            const target = lyrionResolveQueueEditTarget(playQueue, index);
+            if (!target) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            void lyrionMoveQueueItem(target.queueItemId, to, target.expectedRevision).catch(() => {});
+            return;
+        }
         const nextQueue = moveQueueItemToNext(playQueue, index, queueIndexOf(playQueue, currentSong));
         if (nextQueue === playQueue) return;
         updateQueueOrder(nextQueue);
@@ -104,6 +160,26 @@ export const createQueueMutations = ({
 
     // 把 from 的那首移到 to（拖拽排序）；没变或越界时什么都不做。
     const moveQueueSong = (from: number, to: number) => {
+        if (isLyrionPlaybackActive()) {
+            if (
+                from === to ||
+                !Number.isInteger(from) ||
+                !Number.isInteger(to) ||
+                from < 0 ||
+                from >= playQueue.length ||
+                to < 0 ||
+                to >= playQueue.length
+            ) {
+                return;
+            }
+            const target = lyrionResolveQueueEditTarget(playQueue, from);
+            if (!target) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            void lyrionMoveQueueItem(target.queueItemId, to, target.expectedRevision).catch(() => {});
+            return;
+        }
         const nextQueue = moveQueueItem(playQueue, from, to);
         if (nextQueue === playQueue) return;
         updateQueueOrder(nextQueue);

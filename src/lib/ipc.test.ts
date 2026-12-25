@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { isStalePlaybackEvent, ipc, normalizeApiError, resetIpcBridge, setIpcBridge } from "./ipc";
-import { makeBootstrapData, makeMockIpc } from "../test/mockIpc";
+import { makeBootstrapData, makeMockIpc, makeQueueSnapshot } from "../test/mockIpc";
 
 afterEach(() => {
   resetIpcBridge();
@@ -48,6 +48,22 @@ describe("ipc boundary", () => {
     const view = await ipc.playerSetQueue(["a", "b"], { type: "album", id: "alb" }, 1, true);
     expect(view.playback.status).toBe("idle");
     expect(mock.calls).toContain("player_set_queue");
+  });
+
+  it("routes queue edit commands through the bridge with expected arguments", async () => {
+    const mock = makeMockIpc();
+    const queue = makeQueueSnapshot({ revision: 5 });
+    const remove = vi.fn(async () => queue);
+    const move = vi.fn(async () => queue);
+    mock.playerRemoveQueueItem = remove;
+    mock.playerMoveQueueItem = move;
+    setIpcBridge(mock);
+
+    await expect(ipc.playerRemoveQueueItem("qi-2", 4)).resolves.toEqual(queue);
+    expect(remove).toHaveBeenCalledWith("qi-2", 4);
+
+    await expect(ipc.playerMoveQueueItem("qi-1", 0, 5)).resolves.toEqual(queue);
+    expect(move).toHaveBeenCalledWith("qi-1", 0, 5);
   });
 
   it("subscribes and unsubscribes all six player events through one entry", async () => {

@@ -673,6 +673,56 @@ async fn player_set_queue(
     run_blocking(move || handle.set_queue(&track_ids, context, Some(start), autoplay)).await
 }
 
+fn validate_remove_queue_item_args(queue_item_id: &str, expected_revision: i64) -> ApiResult<()> {
+    if queue_item_id.trim().is_empty() {
+        return Err(ApiError::validation("queueItemId must not be empty"));
+    }
+    if expected_revision < 0 {
+        return Err(ApiError::validation("expectedRevision must be >= 0"));
+    }
+    Ok(())
+}
+
+fn validate_move_queue_item_args(
+    queue_item_id: &str,
+    to_index: i64,
+    expected_revision: i64,
+) -> ApiResult<()> {
+    if queue_item_id.trim().is_empty() {
+        return Err(ApiError::validation("queueItemId must not be empty"));
+    }
+    if to_index < 0 || u32::try_from(to_index).is_err() {
+        return Err(ApiError::validation("queue index is out of range"));
+    }
+    if expected_revision < 0 {
+        return Err(ApiError::validation("expectedRevision must be >= 0"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn player_remove_queue_item(
+    state: State<'_, AppState>,
+    queue_item_id: String,
+    expected_revision: i64,
+) -> ApiResult<QueueSnapshot> {
+    validate_remove_queue_item_args(&queue_item_id, expected_revision)?;
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.remove_queue_item(&queue_item_id, expected_revision)).await
+}
+
+#[tauri::command]
+async fn player_move_queue_item(
+    state: State<'_, AppState>,
+    queue_item_id: String,
+    to_index: i64,
+    expected_revision: i64,
+) -> ApiResult<QueueSnapshot> {
+    validate_move_queue_item_args(&queue_item_id, to_index, expected_revision)?;
+    let handle = player_handle(&state)?;
+    run_blocking(move || handle.move_queue_item(&queue_item_id, to_index, expected_revision)).await
+}
+
 #[tauri::command]
 async fn player_list_output_devices() -> ApiResult<Vec<OutputDevice>> {
     run_blocking(|| {
@@ -743,6 +793,8 @@ pub fn run() {
             player_set_repeat,
             player_set_shuffle,
             player_set_queue,
+            player_remove_queue_item,
+            player_move_queue_item,
             player_list_output_devices
         ])
         .run(tauri::generate_context!())
@@ -957,7 +1009,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 39, "expected 39 Tauri commands");
+        assert_eq!(bodies.len(), 41, "expected 41 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",
@@ -998,6 +1050,8 @@ mod tests {
             "handle.set_repeat(",
             "handle.set_shuffle(",
             "handle.set_queue(",
+            "handle.remove_queue_item(",
+            "handle.move_queue_item(",
             "p.get_state(",
             "list_audio_output_devices(",
         ];
@@ -1023,5 +1077,59 @@ mod tests {
             1,
             "diagnostics_get must call get_state() exactly once"
         );
+
+        let source = include_str!("lib.rs");
+        let handler_start = source
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! registration");
+        let handler_end = source[handler_start..]
+            .find("])")
+            .map(|offset| handler_start + offset)
+            .expect("generate_handler! terminator");
+        let handler_list = &source[handler_start..handler_end];
+        for (name, _) in &bodies {
+            let registered = handler_list
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|token| token == name);
+            assert!(
+                registered,
+                "command {name} must be registered in tauri::generate_handler!"
+            );
+        }
+        assert!(handler_list.contains("player_remove_queue_item"));
+        assert!(handler_list.contains("player_move_queue_item"));
+    }
+
+    #[test]
+    fn queue_edit_tauri_argument_validation_maps_to_api_errors() {
+        assert!(validate_remove_queue_item_args("qi-1", 0).is_ok());
+        assert!(validate_move_queue_item_args("qi-1", 0, 0).is_ok());
+        assert!(validate_move_queue_item_args("qi-1", i64::from(u32::MAX), 7).is_ok());
+
+        for (input, expected) in [
+            ("", "queueItemId must not be empty"),
+            ("   ", "queueItemId must not be empty"),
+        ] {
+            let err = validate_remove_queue_item_args(input, 0).unwrap_err();
+            assert_eq!(err.code, ApiErrorCode::Validation);
+            assert_eq!(err.message, expected);
+            let err = validate_move_queue_item_args(input, 0, 0).unwrap_err();
+            assert_eq!(err.code, ApiErrorCode::Validation);
+            assert_eq!(err.message, expected);
+        }
+
+        let err = validate_remove_queue_item_args("qi-1", -1).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "expectedRevision must be >= 0");
+
+        let err = validate_move_queue_item_args("qi-1", 0, -1).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "expectedRevision must be >= 0");
+
+        for bad_to_index in [-1, i64::from(u32::MAX) + 1] {
+            let err = validate_move_queue_item_args("qi-1", bad_to_index, 0).unwrap_err();
+            assert_eq!(err.code, ApiErrorCode::Validation);
+            assert_eq!(err.message, "queue index is out of range");
+        }
     }
 }

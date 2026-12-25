@@ -6,6 +6,7 @@
  * helpers are inert and upstream Folia keeps its browser behavior.
  */
 import type { SongResult } from '../types';
+import type { QueueItemId } from '../../../src/lib/types';
 
 export type LyrionPlaybackStateKind = 'IDLE' | 'PLAYING' | 'PAUSED';
 export type LyrionRepeatMode = 'off' | 'all' | 'one';
@@ -50,6 +51,9 @@ export interface LyrionPlaybackRuntime {
   toggleShuffle(): Promise<void>;
   setOutputDevice(deviceId: string | null): Promise<void>;
   listOutputDevices(): Promise<LyrionOutputDeviceOption[]>;
+  removeQueueItem(queueItemId: QueueItemId, expectedRevision: number): Promise<void>;
+  moveQueueItem(queueItemId: QueueItemId, toIndex: number, expectedRevision: number): Promise<void>;
+  refresh(): Promise<void>;
   clearQueue(): Promise<void>;
 }
 
@@ -136,4 +140,55 @@ export function lyrionListOutputDevices(): Promise<LyrionOutputDeviceOption[]> {
 
 export function lyrionClearQueue(): Promise<void> {
   return activeRuntime ? activeRuntime.clearQueue() : Promise.resolve();
+}
+
+export interface LyrionQueueEditTarget {
+  queueItemId: QueueItemId;
+  expectedRevision: number;
+}
+
+interface LyrionQueueEditMeta {
+  revision: number;
+  itemIds: QueueItemId[];
+}
+
+const queueMetaBySongs = new WeakMap<SongResult[], LyrionQueueEditMeta>();
+
+export function rememberLyrionQueueEditMeta(
+  playQueue: SongResult[],
+  meta: LyrionQueueEditMeta,
+): void {
+  queueMetaBySongs.set(playQueue, { revision: meta.revision, itemIds: [...meta.itemIds] });
+}
+
+export function lyrionResolveQueueEditTarget(
+  playQueue: SongResult[],
+  index: number,
+): LyrionQueueEditTarget | null {
+  if (!Number.isInteger(index) || index < 0 || index >= playQueue.length) return null;
+  const meta = queueMetaBySongs.get(playQueue);
+  if (!meta || meta.itemIds.length !== playQueue.length) return null;
+  if (!Number.isSafeInteger(meta.revision) || meta.revision < 0) return null;
+  const itemId = meta.itemIds[index];
+  if (typeof itemId !== 'string' || itemId.length === 0) return null;
+  return { queueItemId: itemId, expectedRevision: meta.revision };
+}
+
+export function lyrionRemoveQueueItem(
+  queueItemId: QueueItemId,
+  expectedRevision: number,
+): Promise<void> {
+  return activeRuntime ? activeRuntime.removeQueueItem(queueItemId, expectedRevision) : Promise.resolve();
+}
+
+export function lyrionMoveQueueItem(
+  queueItemId: QueueItemId,
+  toIndex: number,
+  expectedRevision: number,
+): Promise<void> {
+  return activeRuntime ? activeRuntime.moveQueueItem(queueItemId, toIndex, expectedRevision) : Promise.resolve();
+}
+
+export function lyrionRefreshPlayback(): Promise<void> {
+  return activeRuntime ? activeRuntime.refresh() : Promise.resolve();
 }

@@ -16,6 +16,7 @@ import type {
   PlaybackStatus,
   PlayerStateView,
   QueueContext,
+  QueueItemId,
   QueueSnapshot,
   RepeatMode,
   TrackSummary,
@@ -49,6 +50,7 @@ export interface FoliaPlayerProjection {
   repeat: RepeatMode;
   shuffle: boolean;
   queueTrackIds: string[];
+  queueItemIds: QueueItemId[];
   queueItems: TrackSummary[];
   currentIndex: number | null;
   queue: QueueSnapshot;
@@ -62,6 +64,7 @@ export interface PlayerAdapterSnapshot extends FoliaPlayerProjection {
   connection: PlayerAdapterConnection;
   loadError: ApiError | null;
   commandError: ApiError | null;
+  syncPending: boolean;
 }
 
 export interface PlayerAdapter {
@@ -94,6 +97,12 @@ export interface PlayerAdapter {
     startIndex?: number,
     autoplay?: boolean,
   ): Promise<PlayerStateView>;
+  removeQueueItem(queueItemId: QueueItemId, expectedRevision: number): Promise<QueueSnapshot>;
+  moveQueueItem(
+    queueItemId: QueueItemId,
+    toIndex: number,
+    expectedRevision: number,
+  ): Promise<QueueSnapshot>;
   listOutputDevices(): Promise<OutputDevice[]>;
 }
 
@@ -158,6 +167,7 @@ export function projectPlaybackState(state: PlaybackFreshnessState): FoliaPlayer
     repeat: state.queue.repeat,
     shuffle: state.queue.shuffle,
     queueTrackIds: state.queue.items.map((item) => item.id),
+    queueItemIds: state.queue.itemIds,
     queueItems: state.queue.items,
     currentIndex: state.queue.currentIndex,
     queue: state.queue,
@@ -204,10 +214,14 @@ function sameQueueContent(a: QueueSnapshot, b: QueueSnapshot): boolean {
     a.repeat !== b.repeat ||
     a.shuffle !== b.shuffle ||
     a.items.length !== b.items.length ||
+    a.itemIds.length !== b.itemIds.length ||
     a.context?.type !== b.context?.type ||
     a.context?.id !== b.context?.id
   ) {
     return false;
+  }
+  for (let index = 0; index < a.itemIds.length; index += 1) {
+    if (a.itemIds[index] !== b.itemIds[index]) return false;
   }
   for (let index = 0; index < a.items.length; index += 1) {
     const left = a.items[index];
@@ -220,11 +234,41 @@ function sameQueueContent(a: QueueSnapshot, b: QueueSnapshot): boolean {
   return true;
 }
 
+function isValidQueueSnapshot(queue: QueueSnapshot | null | undefined): queue is QueueSnapshot {
+  if (!queue || typeof queue !== "object") return false;
+  if (!Number.isSafeInteger(queue.revision) || queue.revision < 0) return false;
+  if (!Array.isArray(queue.items) || !Array.isArray(queue.itemIds)) return false;
+  if (queue.items.length !== queue.itemIds.length) return false;
+  if (
+    queue.currentIndex !== null &&
+    (!Number.isSafeInteger(queue.currentIndex) ||
+      queue.currentIndex < 0 ||
+      queue.currentIndex >= queue.items.length)
+  ) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const itemId of queue.itemIds) {
+    if (typeof itemId !== "string" || itemId.length === 0 || seen.has(itemId)) return false;
+    seen.add(itemId);
+  }
+  return true;
+}
+
+function invalidQueueSnapshotError(): ApiError {
+  return {
+    code: "INTERNAL",
+    message: "Queue snapshot response is invalid or missing itemIds; synchronizing authoritative state",
+    retryable: true,
+  };
+}
+
 export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
   let freshness = createIdleFreshnessState();
   let connection: PlayerAdapterConnection = "idle";
   let loadError: ApiError | null = null;
   let commandError: ApiError | null = null;
+  let syncPending = false;
   let initialized = false;
   let pendingEvents: PlayerEvent[] = [];
   let activeStarts = 0;
@@ -233,6 +277,8 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
   const listeners = new Set<() => void>();
   let queueRefreshInFlight: Promise<void> | null = null;
   let queueRefreshQueued = false;
+  let queueEditTail: Promise<void> = Promise.resolve();
+  let reconcileInFlight: Promise<void> | null = null;
 
   const notify = () => {
     for (const listener of [...listeners]) listener();
@@ -243,9 +289,16 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
     connection,
     loadError,
     commandError,
+    syncPending,
   });
 
+  const requireValidQueueSnapshot = (queue: QueueSnapshot): QueueSnapshot => {
+    if (!isValidQueueSnapshot(queue)) throw invalidQueueSnapshotError();
+    return queue;
+  };
+
   const applyFreshQueue = (incoming: QueueSnapshot): boolean => {
+    requireValidQueueSnapshot(incoming);
     if (incoming.revision < freshness.queue.revision) return false;
     if (
       incoming.revision === freshness.queue.revision &&
@@ -311,6 +364,7 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
       try {
         const queue = await bridge.playerGetQueue();
         if (token !== startToken || !initialized) return;
+        requireValidQueueSnapshot(queue);
         applyFreshQueue(queue);
       } catch {
         // Queue refresh after an event/command is best-effort; the connection
@@ -361,6 +415,7 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
     try {
       const view: PlayerStateView = await bridge.playerGetState();
       if (token !== startToken) return;
+      requireValidQueueSnapshot(view.queue);
       freshness = createFreshnessState(view);
       connection = "ready";
       loadError = null;
@@ -387,6 +442,8 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
       queueRefreshInFlight = null;
       queueRefreshQueued = false;
       commandError = null;
+      syncPending = false;
+      reconcileInFlight = null;
       freshness = createIdleFreshnessState();
       connection = "loading";
       loadError = null;
@@ -434,6 +491,8 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
         connection = "idle";
         loadError = null;
         commandError = null;
+        syncPending = false;
+        reconcileInFlight = null;
         const unsubscribe = unsubscribeIpc;
         unsubscribeIpc = null;
         unsubscribe?.();
@@ -447,14 +506,24 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
     try {
       const view = await bridge.playerGetState();
       if (token !== startToken) return;
-      freshness = createFreshnessState(view);
+      requireValidQueueSnapshot(view.queue);
+      if (!initialized) {
+        freshness = createFreshnessState(view);
+      } else {
+        applyPlayerView(view);
+      }
       connection = "ready";
       loadError = null;
+      const wasSyncPending = syncPending;
+      syncPending = false;
+      if (wasSyncPending) commandError = null;
       notify();
     } catch (error: unknown) {
       if (token !== startToken) return;
+      const normalized = normalizeApiError(error);
       connection = "error";
-      loadError = normalizeApiError(error);
+      loadError = normalized;
+      if (syncPending) commandError = normalized;
       notify();
     }
   };
@@ -462,6 +531,7 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
   const getQueue = async (): Promise<QueueSnapshot> => {
     const token = startToken;
     const queue = await bridge.playerGetQueue();
+    requireValidQueueSnapshot(queue);
     if (token === startToken && initialized) applyFreshQueue(queue);
     return queue;
   };
@@ -469,7 +539,7 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
   const runCommand = async <T>(operation: () => Promise<T>): Promise<T> => {
     try {
       const result = await operation();
-      if (commandError !== null) {
+      if (commandError !== null && !syncPending) {
         commandError = null;
         notify();
       }
@@ -481,6 +551,126 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
       throw normalized;
     }
   };
+
+  const enqueueQueueEdit = <T>(task: () => Promise<T>): Promise<T> => {
+    const result = queueEditTail.then(task, task);
+    queueEditTail = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  };
+
+  const refreshAuthoritativeAfterRejectedEdit = async (): Promise<void> => {
+    const token = startToken;
+    try {
+      const queue = await bridge.playerGetQueue();
+      if (token !== startToken) return;
+      requireValidQueueSnapshot(queue);
+      if (initialized) applyFreshQueue(queue);
+      return;
+    } catch {
+      // Fall back to player_get_state below.
+    }
+    try {
+      const view = await bridge.playerGetState();
+      if (token !== startToken) return;
+      requireValidQueueSnapshot(view.queue);
+      if (initialized) applyPlayerView(view);
+    } catch {
+      // The original edit error remains in commandError; refresh()/start() can recover.
+    }
+  };
+
+  const reconcileSyncPending = (): Promise<void> => {
+    if (reconcileInFlight) return reconcileInFlight;
+    const token = startToken;
+    const run = (async () => {
+      let lastError: ApiError = {
+        code: "INTERNAL",
+        message: "Failed to synchronize authoritative player state",
+        retryable: true,
+      };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const view = await bridge.playerGetState();
+          if (token !== startToken) return;
+          requireValidQueueSnapshot(view.queue);
+          if (initialized) {
+            applyPlayerView(view);
+            connection = "ready";
+            loadError = null;
+          } else {
+            freshness = createFreshnessState(view);
+          }
+          syncPending = false;
+          commandError = null;
+          notify();
+          return;
+        } catch (error: unknown) {
+          if (token !== startToken) return;
+          lastError = normalizeApiError(error);
+        }
+      }
+      if (token !== startToken) return;
+      syncPending = true;
+      commandError = lastError;
+      notify();
+    })();
+    reconcileInFlight = run;
+    void run.finally(() => {
+      if (reconcileInFlight === run) reconcileInFlight = null;
+    });
+    return run;
+  };
+
+  const enterSyncPending = (error: ApiError): void => {
+    syncPending = true;
+    commandError = error;
+    notify();
+    void reconcileSyncPending();
+  };
+
+  const runQueueEdit = (operation: () => Promise<QueueSnapshot>): Promise<QueueSnapshot> =>
+    enqueueQueueEdit(async () => {
+      if (syncPending) {
+        void reconcileSyncPending();
+        const blocked: ApiError = {
+          code: "CONFLICT",
+          message: "Queue synchronization is pending; edit blocked until authoritative state is restored",
+          retryable: true,
+        };
+        throw blocked;
+      }
+      try {
+        return await runCommand(async () => {
+          const result = await operation();
+          requireValidQueueSnapshot(result);
+          if (result.revision < freshness.queue.revision) {
+            const stale: ApiError = {
+              code: "INTERNAL",
+              message: "Queue snapshot response is older than the current state; synchronizing authoritative state",
+              retryable: true,
+            };
+            throw stale;
+          }
+          applyFreshQueue(result);
+          return result;
+        });
+      } catch (error: unknown) {
+        const normalized = normalizeApiError(error);
+        if (
+          normalized.code === "CONFLICT" ||
+          normalized.code === "NOT_FOUND" ||
+          normalized.code === "VALIDATION"
+        ) {
+          await refreshAuthoritativeAfterRejectedEdit();
+        } else {
+          enterSyncPending(normalized);
+        }
+        throw normalized;
+      }
+    });
 
   return {
     getSnapshot: snapshot,
@@ -573,6 +763,10 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
         applyPlayerView(view);
         return view;
       }),
+    removeQueueItem: (queueItemId, expectedRevision) =>
+      runQueueEdit(() => bridge.playerRemoveQueueItem(queueItemId, expectedRevision)),
+    moveQueueItem: (queueItemId, toIndex, expectedRevision) =>
+      runQueueEdit(() => bridge.playerMoveQueueItem(queueItemId, toIndex, expectedRevision)),
     listOutputDevices: () =>
       runCommand(async () => {
         const devices = await bridge.playerListOutputDevices();

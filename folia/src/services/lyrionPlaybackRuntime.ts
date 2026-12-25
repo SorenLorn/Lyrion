@@ -22,6 +22,7 @@ import { sayStatusResult } from '../stores/useStatusMessageStore';
 import { isLyrionTrackUnavailable } from './lyrionLibraryBridge';
 import {
   registerLyrionPlaybackRuntime,
+  rememberLyrionQueueEditMeta,
   type LyrionOutputDeviceOption,
   type LyrionPlaybackRuntime,
   type LyrionPlaybackView,
@@ -116,7 +117,7 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
 
   const mapQueue = (snapshot: PlayerAdapterSnapshot): SongResult[] => {
     const queue = snapshot.queue;
-    const key = `${queue.revision}:${queue.items.map((item) => item.id).join('\u0001')}`;
+    const key = `${queue.revision}:${queue.itemIds.join('\u0001')}:${queue.items.map((item) => item.id).join('\u0001')}`;
     if (key === cachedQueueKey) return cachedQueueSongs;
     cachedQueueKey = key;
     cachedQueueSongs = queue.items.map(toFoliaSong);
@@ -129,7 +130,18 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
   ): { trackId: string | null; song: SongResult | null } => {
     if (snapshot.trackId) {
       const queue = snapshot.queue;
-      const queueIndex = queue.items.findIndex((item) => item.id === snapshot.trackId);
+      let queueIndex = -1;
+      if (
+        queue.currentIndex !== null &&
+        queue.currentIndex >= 0 &&
+        queue.currentIndex < queue.items.length &&
+        queue.items[queue.currentIndex]?.id === snapshot.trackId
+      ) {
+        queueIndex = queue.currentIndex;
+      }
+      if (queueIndex < 0) {
+        queueIndex = queue.items.findIndex((item) => item.id === snapshot.trackId);
+      }
       if (queueIndex >= 0) {
         const song = queueSongs[queueIndex] ?? null;
         if (song) return { trackId: snapshot.trackId, song };
@@ -188,6 +200,11 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
     if (Object.keys(partial).length > 0) {
       usePlaybackStore.setState(partial);
     }
+    const liveQueue = usePlaybackStore.getState().playQueue;
+    rememberLyrionQueueEditMeta(liveQueue, {
+      revision: snapshot.queue.revision,
+      itemIds: snapshot.queue.itemIds,
+    });
 
     const audioState = useAudioSettingsStore.getState();
     const audioPartial: Partial<ReturnType<typeof useAudioSettingsStore.getState>> = {};
@@ -357,6 +374,15 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
         throw error;
       }
     },
+    removeQueueItem: (queueItemId, expectedRevision) =>
+      runCommand(async () => {
+        await adapter.removeQueueItem(queueItemId, expectedRevision);
+      }),
+    moveQueueItem: (queueItemId, toIndex, expectedRevision) =>
+      runCommand(async () => {
+        await adapter.moveQueueItem(queueItemId, toIndex, expectedRevision);
+      }),
+    refresh: () => adapter.refresh(),
     clearQueue: async () => {
       showUnsupported('Queue editing is not available yet; the Lyrion engine owns the queue.');
     },

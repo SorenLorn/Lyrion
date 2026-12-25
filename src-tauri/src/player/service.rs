@@ -22,7 +22,7 @@ use lyrion_audio::{
 };
 use lyrion_core::{
     ApiError, ApiErrorCode, ApiResult, PlaybackStateSnapshot, PlaybackStatus, PlayerStateView,
-    ProviderRepository, QueueContext, QueueContextType, QueueSnapshot, RepeatMode,
+    ProviderRepository, QueueContext, QueueContextType, QueueItemId, QueueSnapshot, RepeatMode,
     TrackAvailability, TrackDetail, TrackSummary,
 };
 use lyrion_db::Db;
@@ -202,7 +202,50 @@ pub enum PlayerCommand {
         autoplay: bool,
         reply: Sender<ApiResult<PlayerStateView>>,
     },
+    RemoveQueueItem {
+        queue_item_id: QueueItemId,
+        expected_revision: u64,
+        reply: Sender<ApiResult<QueueSnapshot>>,
+    },
+    MoveQueueItem {
+        queue_item_id: QueueItemId,
+        to_index: u32,
+        expected_revision: u64,
+        reply: Sender<ApiResult<QueueSnapshot>>,
+    },
+    #[cfg(test)]
+    SetShuffleOrderForTest {
+        order: Vec<u32>,
+        reply: Sender<ApiResult<QueueSnapshot>>,
+    },
     Shutdown,
+}
+
+/// Validate the raw queue-item id supplied at the command boundary and map
+/// invalid input to the project's `ApiError` (never a raw deserialization
+/// error).
+fn parse_queue_item_id(raw: &str) -> ApiResult<QueueItemId> {
+    if raw.trim().is_empty() {
+        return Err(ApiError::validation("queueItemId must not be empty"));
+    }
+    Ok(QueueItemId::new(raw))
+}
+
+/// Validate a signed `toIndex` from the command boundary into a queue index.
+fn parse_to_index(raw: i64) -> ApiResult<u32> {
+    if raw < 0 {
+        return Err(ApiError::validation("queue index is out of range"));
+    }
+    u32::try_from(raw).map_err(|_| ApiError::validation("queue index is out of range"))
+}
+
+/// Validate a signed `expectedRevision` from the command boundary into the
+/// queue's `u64` revision space.
+fn parse_expected_revision(raw: i64) -> ApiResult<u64> {
+    if raw < 0 {
+        return Err(ApiError::validation("expectedRevision must be >= 0"));
+    }
+    Ok(raw as u64)
 }
 
 /// Cloneable handle used by Tauri commands to dispatch PlayerCommands.
@@ -248,6 +291,53 @@ impl PlayerServiceHandle {
     pub fn get_queue(&self) -> ApiResult<QueueSnapshot> {
         let (tx, rx) = bounded(1);
         self.dispatch(PlayerCommand::GetQueue(tx))?;
+        Self::await_reply(&rx)
+    }
+
+    /// Internal D1 remove command: rejects the current entry in every playback
+    /// state and validates `expected_revision` inside the PlayerService loop.
+    pub(crate) fn remove_queue_item(
+        &self,
+        queue_item_id: &str,
+        expected_revision: i64,
+    ) -> ApiResult<QueueSnapshot> {
+        let queue_item_id = parse_queue_item_id(queue_item_id)?;
+        let expected_revision = parse_expected_revision(expected_revision)?;
+        let (tx, rx) = bounded(1);
+        self.dispatch(PlayerCommand::RemoveQueueItem {
+            queue_item_id,
+            expected_revision,
+            reply: tx,
+        })?;
+        Self::await_reply(&rx)
+    }
+
+    /// Internal move command: validates `expected_revision` and the target
+    /// entry inside the PlayerService loop; never touches the AudioEngine.
+    pub(crate) fn move_queue_item(
+        &self,
+        queue_item_id: &str,
+        to_index: i64,
+        expected_revision: i64,
+    ) -> ApiResult<QueueSnapshot> {
+        let queue_item_id = parse_queue_item_id(queue_item_id)?;
+        let to_index = parse_to_index(to_index)?;
+        let expected_revision = parse_expected_revision(expected_revision)?;
+        let (tx, rx) = bounded(1);
+        self.dispatch(PlayerCommand::MoveQueueItem {
+            queue_item_id,
+            to_index,
+            expected_revision,
+            reply: tx,
+        })?;
+        Self::await_reply(&rx)
+    }
+
+    /// Deterministic shuffle order injection for service-level tests.
+    #[cfg(test)]
+    pub(crate) fn set_shuffle_order_for_test(&self, order: Vec<u32>) -> ApiResult<QueueSnapshot> {
+        let (tx, rx) = bounded(1);
+        self.dispatch(PlayerCommand::SetShuffleOrderForTest { order, reply: tx })?;
         Self::await_reply(&rx)
     }
 
@@ -1161,6 +1251,37 @@ impl PlayerLoopState {
                 let view = self.handle_set_queue(track_ids, context, start_index, autoplay);
                 let _ = reply.send(view);
             }
+            PlayerCommand::RemoveQueueItem {
+                queue_item_id,
+                expected_revision,
+                reply,
+            } => {
+                // D1: the QueueModel rejects the current entry in every
+                // playback state. Queue edits never touch EngineControl,
+                // request ids or `player:*` events.
+                let result = self
+                    .queue
+                    .remove_queue_item(&queue_item_id, expected_revision);
+                let _ = reply.send(result);
+            }
+            PlayerCommand::MoveQueueItem {
+                queue_item_id,
+                to_index,
+                expected_revision,
+                reply,
+            } => {
+                // Ordinary queue move: QueueModel only. Never calls
+                // engine.load/stop, next_request_id or complete_engine_command.
+                let result =
+                    self.queue
+                        .move_queue_item(&queue_item_id, to_index, expected_revision);
+                let _ = reply.send(result);
+            }
+            #[cfg(test)]
+            PlayerCommand::SetShuffleOrderForTest { order, reply } => {
+                let result = self.queue.set_order_for_test(order);
+                let _ = reply.send(result);
+            }
             PlayerCommand::Shutdown => {
                 self.shutdown = true;
             }
@@ -1406,6 +1527,9 @@ mod tests {
         fail_next_play: AtomicBool,
         seek_count: AtomicU64,
         play_count: AtomicU64,
+        /// Counts every mutating EngineControl call (load/play/pause/stop/
+        /// seek/volume/mute/output-device). Queue edits must not change it.
+        mutation_count: AtomicU64,
     }
 
     impl FakeEngine {
@@ -1420,6 +1544,7 @@ mod tests {
                 fail_next_play: AtomicBool::new(false),
                 seek_count: AtomicU64::new(0),
                 play_count: AtomicU64::new(0),
+                mutation_count: AtomicU64::new(0),
             })
         }
 
@@ -1517,6 +1642,7 @@ mod tests {
             track_id: Option<String>,
             request_id: Option<u64>,
         ) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.load_count.fetch_add(1, Ordering::Relaxed);
             if self.fail_next_load.swap(false, Ordering::Relaxed) {
                 return Err(AudioError::internal("injected auto-advance load failure"));
@@ -1538,6 +1664,7 @@ mod tests {
         }
 
         fn play(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             if let Some(gate) = &self.play_gate {
                 gate.wait();
             }
@@ -1558,6 +1685,7 @@ mod tests {
         }
 
         fn pause(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Paused;
             });
@@ -1565,6 +1693,7 @@ mod tests {
         }
 
         fn stop(&self, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.mutate(request_id, |snap| {
                 snap.status = PlaybackStatus::Stopped;
                 snap.position_ms = 0;
@@ -1573,6 +1702,7 @@ mod tests {
         }
 
         fn seek(&self, position_ms: u64, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.seek_count.fetch_add(1, Ordering::Relaxed);
             if self.fail_next_seek.swap(false, Ordering::Relaxed) {
                 let error = AudioError::seek_unsupported("injected seek failure");
@@ -1588,6 +1718,7 @@ mod tests {
         }
 
         fn set_volume(&self, volume: f32, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
                 return Err(AudioError::invalid_argument(
                     "volume must be a finite number in [0.0, 1.0]",
@@ -1600,6 +1731,7 @@ mod tests {
         }
 
         fn set_muted(&self, muted: bool, request_id: Option<u64>) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.mutate(request_id, |snap| {
                 snap.muted = muted;
             });
@@ -1611,6 +1743,7 @@ mod tests {
             device_id: Option<String>,
             request_id: Option<u64>,
         ) -> Result<(), AudioError> {
+            self.mutation_count.fetch_add(1, Ordering::Relaxed);
             self.mutate(request_id, |snap| {
                 snap.output_device = device_id.map(|id| OutputDevice {
                     id: Some(id),
@@ -3481,6 +3614,879 @@ mod tests {
             rig.engine.snapshot().error.map(|e| e.code),
             Some(ApiErrorCode::AudioSeekUnsupported)
         );
+
+        rig.shutdown();
+    }
+
+    // ---------- F5-1: internal queue edit operations ----------
+
+    fn assert_queue_item_ids_aligned(queue: &QueueSnapshot) {
+        assert_eq!(
+            queue.item_ids.len(),
+            queue.items.len(),
+            "item_ids must align one-to-one with items"
+        );
+        let unique: HashSet<&QueueItemId> = queue.item_ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            queue.item_ids.len(),
+            "QueueItemIds must be unique within a snapshot"
+        );
+        for item_id in &queue.item_ids {
+            assert!(
+                !item_id.as_str().trim().is_empty(),
+                "QueueItemId must not be empty"
+            );
+        }
+        if let Some(index) = queue.current_index {
+            assert!((index as usize) < queue.items.len());
+        }
+    }
+
+    fn set_engine_state(
+        rig: &TestRig,
+        status: PlaybackStatus,
+        buffering: bool,
+        track_id: Option<&str>,
+        position_ms: u64,
+    ) {
+        rig.engine.mutate_silent(|snap| {
+            snap.status = status;
+            snap.buffering = buffering;
+            snap.track_id = track_id.map(str::to_string);
+            snap.position_ms = position_ms;
+        });
+    }
+
+    #[test]
+    fn queue_edit_move_current_preserves_playback_and_does_not_touch_engine() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(1), true)
+            .unwrap();
+
+        let before_queue = rig.handle.get_queue().unwrap();
+        let before_playback = rig.engine.snapshot();
+        let before_events = rig.sink.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+        let before_loads = rig.engine.load_count.load(Ordering::Relaxed);
+        let current_id = before_queue.item_ids[1].clone();
+
+        let view = rig
+            .handle
+            .move_queue_item(current_id.as_str(), 2, before_queue.revision as i64)
+            .unwrap();
+        assert_eq!(view.current_index, Some(2));
+        assert_eq!(
+            view.items.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c", "b"]
+        );
+        assert_eq!(view.item_ids[2], current_id);
+        assert_eq!(view.revision, before_queue.revision + 1);
+
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(
+            state.playback, before_playback,
+            "epoch/position/status/request id must stay unchanged"
+        );
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations,
+            "moving the current item must not touch EngineControl"
+        );
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), before_loads);
+        assert_eq!(
+            rig.sink.snapshot(),
+            before_events,
+            "queue move must not emit playback events"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_remove_non_current_preserves_playback_and_does_not_touch_engine() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+
+        let before_queue = rig.handle.get_queue().unwrap();
+        let before_playback = rig.engine.snapshot();
+        let before_events = rig.sink.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+        let remove_id = before_queue.item_ids[1].clone(); // b, not current
+
+        let view = rig
+            .handle
+            .remove_queue_item(remove_id.as_str(), before_queue.revision as i64)
+            .unwrap();
+        assert_eq!(
+            view.items.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert_eq!(view.current_index, Some(0));
+        assert_eq!(
+            view.item_ids,
+            vec![
+                before_queue.item_ids[0].clone(),
+                before_queue.item_ids[2].clone()
+            ]
+        );
+        assert_eq!(view.revision, before_queue.revision + 1);
+
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations
+        );
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            1,
+            "only the initial set_queue load"
+        );
+        assert_eq!(rig.sink.snapshot(), before_events);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_remove_current_is_rejected_in_every_playback_state() {
+        let rig = start_rig(&["a"]);
+        let states = [
+            ("Playing", PlaybackStatus::Playing, false),
+            ("Buffering", PlaybackStatus::Playing, true),
+            ("Paused", PlaybackStatus::Paused, false),
+            ("Stopped", PlaybackStatus::Stopped, false),
+            ("Ended", PlaybackStatus::Ended, false),
+            ("Ready", PlaybackStatus::Ready, false),
+            ("Loading", PlaybackStatus::Loading, false),
+            ("Seeking", PlaybackStatus::Seeking, false),
+            ("Idle", PlaybackStatus::Idle, false),
+            ("Error", PlaybackStatus::Error, false),
+        ];
+
+        for (label, status, buffering) in states {
+            // Single-item queue: even when Ended, reconcile does not advance.
+            rig.handle
+                .set_queue(&ids(&["a"]), None, Some(0), true)
+                .unwrap();
+            set_engine_state(&rig, status, buffering, Some("a"), 500);
+            // Let reconcile observe the injected state before taking baselines
+            // (an Ended snapshot legitimately marks its own ended key first).
+            rig.handle.get_state().unwrap();
+
+            let before_queue = rig.handle.get_queue().unwrap();
+            let before_playback = rig.engine.snapshot();
+            let before_events = rig.sink.snapshot();
+            let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+            let current_id = before_queue.item_ids[0].clone();
+
+            let err = rig
+                .handle
+                .remove_queue_item(current_id.as_str(), before_queue.revision as i64)
+                .expect_err(label);
+            assert_eq!(err.code, ApiErrorCode::Conflict, "{label}");
+            assert_eq!(
+                err.message, "cannot remove the currently playing queue item",
+                "{label}"
+            );
+
+            let after_queue = rig.handle.get_queue().unwrap();
+            assert_eq!(after_queue, before_queue, "{label}: queue unchanged");
+            assert_eq!(
+                rig.engine.snapshot(),
+                before_playback,
+                "{label}: playback unchanged"
+            );
+            assert_eq!(
+                rig.engine.mutation_count.load(Ordering::Relaxed),
+                before_mutations,
+                "{label}: no engine command"
+            );
+            assert_eq!(
+                rig.sink.snapshot(),
+                before_events,
+                "{label}: no new playback event"
+            );
+        }
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_remove_non_current_is_allowed_in_playing_paused_stopped_ended_buffering() {
+        let rig = start_rig(&["a", "b"]);
+        let states = [
+            ("Playing", PlaybackStatus::Playing, false),
+            ("Buffering", PlaybackStatus::Playing, true),
+            ("Paused", PlaybackStatus::Paused, false),
+            ("Stopped", PlaybackStatus::Stopped, false),
+            ("Ended", PlaybackStatus::Ended, false),
+        ];
+
+        for (label, status, buffering) in states {
+            // Current "a" is last in the queue so Ended does not auto-advance.
+            rig.handle
+                .set_queue(&ids(&["b", "a"]), None, Some(1), true)
+                .unwrap();
+            set_engine_state(&rig, status, buffering, Some("a"), 700);
+            rig.handle.get_state().unwrap();
+
+            let before_queue = rig.handle.get_queue().unwrap();
+            let before_playback = rig.engine.snapshot();
+            let before_events = rig.sink.snapshot();
+            let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+            let current_id = before_queue.item_ids[1].clone();
+            let remove_id = before_queue.item_ids[0].clone(); // "b", non-current
+
+            let view = rig
+                .handle
+                .remove_queue_item(remove_id.as_str(), before_queue.revision as i64)
+                .unwrap();
+            assert_eq!(
+                view.items.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+                vec!["a"],
+                "{label}"
+            );
+            assert_eq!(view.current_index, Some(0), "{label}");
+            assert_eq!(view.item_ids, vec![current_id], "{label}");
+            assert_eq!(view.revision, before_queue.revision + 1, "{label}");
+
+            assert_eq!(
+                rig.engine.snapshot(),
+                before_playback,
+                "{label}: playback unchanged"
+            );
+            assert_eq!(
+                rig.engine.mutation_count.load(Ordering::Relaxed),
+                before_mutations,
+                "{label}: no engine command"
+            );
+            assert_eq!(
+                rig.sink.snapshot(),
+                before_events,
+                "{label}: no new playback event"
+            );
+            assert_eq!(
+                rig.handle.get_state().unwrap().playback,
+                before_playback,
+                "{label}: public state unchanged"
+            );
+        }
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_expected_revision_and_boundary_validation() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+        let initial = rig.handle.get_queue().unwrap();
+        let initial_rev = initial.revision as i64;
+        let id_b = initial.item_ids[1].clone();
+
+        // Valid move bumps revision exactly once.
+        let moved = rig
+            .handle
+            .move_queue_item(id_b.as_str(), 2, initial_rev)
+            .unwrap();
+        assert_eq!(moved.revision, initial.revision + 1);
+        let current_rev = moved.revision as i64;
+        let before = rig.handle.get_queue().unwrap();
+        let before_playback = rig.engine.snapshot();
+        let before_events = rig.sink.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+
+        // from == to is a successful no-op with no revision change.
+        let noop = rig
+            .handle
+            .move_queue_item(id_b.as_str(), 2, current_rev)
+            .unwrap();
+        assert_eq!(noop, before);
+        assert_eq!(noop.revision, before.revision);
+
+        // Stale expectedRevision -> Conflict, checked before target/bounds.
+        let err = rig
+            .handle
+            .remove_queue_item(id_b.as_str(), initial_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Conflict);
+        assert_eq!(err.message, "queue revision mismatch");
+
+        let err = rig
+            .handle
+            .move_queue_item(id_b.as_str(), 99, initial_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Conflict);
+        assert_eq!(err.message, "queue revision mismatch");
+
+        // Invalid command-boundary values map to ApiError::Validation.
+        let err = rig.handle.remove_queue_item(id_b.as_str(), -1).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "expectedRevision must be >= 0");
+
+        let err = rig
+            .handle
+            .remove_queue_item("   ", current_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "queueItemId must not be empty");
+
+        let err = rig
+            .handle
+            .move_queue_item(id_b.as_str(), -1, current_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "queue index is out of range");
+
+        let too_large = i64::from(u32::MAX) + 1;
+        let err = rig
+            .handle
+            .move_queue_item(id_b.as_str(), too_large, current_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "queue index is out of range");
+
+        // QueueModel-level target/bounds checks.
+        let err = rig
+            .handle
+            .move_queue_item(id_b.as_str(), 3, current_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "queue index is out of range");
+
+        let err = rig
+            .handle
+            .remove_queue_item("qi-does-not-exist", current_rev)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::NotFound);
+        assert_eq!(err.message, "queue item not found");
+
+        // None of the failures moved the queue or touched the engine.
+        let after = rig.handle.get_queue().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations
+        );
+        assert_eq!(rig.sink.snapshot(), before_events);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_duplicate_track_ids_use_queue_item_ids() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "a", "b"]), None, Some(0), true)
+            .unwrap();
+        let queue = rig.handle.get_queue().unwrap();
+        assert_eq!(
+            queue.items[0].id, queue.items[1].id,
+            "two entries share the same track id"
+        );
+        assert_ne!(
+            queue.item_ids[0], queue.item_ids[1],
+            "duplicate tracks get distinct QueueItemIds"
+        );
+        let id_first_a = queue.item_ids[0].clone();
+        let id_second_a = queue.item_ids[1].clone();
+        let rev = queue.revision as i64;
+        let before_playback = rig.engine.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+
+        // Move the second "a" (not the current entry) by its QueueItemId.
+        let moved = rig
+            .handle
+            .move_queue_item(id_second_a.as_str(), 2, rev)
+            .unwrap();
+        assert_eq!(
+            moved
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "a"]
+        );
+        assert_eq!(
+            moved.item_ids,
+            vec![
+                id_first_a.clone(),
+                queue.item_ids[2].clone(),
+                id_second_a.clone()
+            ]
+        );
+        assert_eq!(moved.current_index, Some(0));
+        assert_eq!(moved.item_ids[0], id_first_a);
+
+        // Current is still the first "a": deleting it is rejected by D1.
+        let rev2 = moved.revision as i64;
+        let err = rig
+            .handle
+            .remove_queue_item(id_first_a.as_str(), rev2)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Conflict);
+        assert_eq!(
+            err.message,
+            "cannot remove the currently playing queue item"
+        );
+
+        // The second "a" is non-current (at index 2) and removable.
+        let removed = rig
+            .handle
+            .remove_queue_item(id_second_a.as_str(), rev2)
+            .unwrap();
+        assert_eq!(
+            removed
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(removed.current_index, Some(0));
+        assert_eq!(
+            removed.item_ids,
+            vec![id_first_a, queue.item_ids[2].clone()]
+        );
+
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations
+        );
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_position_tick_does_not_bump_queue_revision() {
+        let rig = start_rig(&["a", "b"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b"]), None, Some(0), true)
+            .unwrap();
+        let before_queue = rig.handle.get_queue().unwrap();
+        let playback = rig.engine.snapshot();
+
+        rig.engine.push_event(AudioEvent {
+            meta: AudioEventMeta {
+                epoch: playback.epoch,
+                revision: playback.revision,
+                request_id: playback.request_id,
+            },
+            kind: AudioEventKind::PositionTick {
+                position_ms: 250,
+                at_unix_ms: 12_345,
+                track_id: Some("a".into()),
+                duration_ms: Some(1000),
+            },
+        });
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(
+            state.queue.revision, before_queue.revision,
+            "pure position update must not bump queue revision"
+        );
+        assert_eq!(
+            rig.handle.get_queue().unwrap().revision,
+            before_queue.revision
+        );
+        assert_eq!(
+            rig.sink.events_named("player:progress").len(),
+            1,
+            "position tick still reached the progress channel"
+        );
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            1,
+            "only the initial set_queue load mutated the engine"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_track_ended_drains_before_edit_and_stale_revision_conflicts() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+        let before = rig.handle.get_queue().unwrap();
+        let current_a = before.item_ids[0].clone();
+
+        // TrackEnded is queued before the edit command. `run()` drains engine
+        // events (auto-advance to "b", revision +1) before handling the edit,
+        // so the user's old expectedRevision conflicts instead of double-
+        // advancing or deleting the wrong entry.
+        rig.engine.push_event(track_ended(1, 1, Some(1), "a"));
+        let err = rig
+            .handle
+            .remove_queue_item(current_a.as_str(), before.revision as i64)
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Conflict);
+        assert_eq!(err.message, "queue revision mismatch");
+
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(state.queue.current_index, Some(1));
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "exactly initial load + one auto-advance"
+        );
+        assert_eq!(
+            rig.sink.events_named("player:track-ended").len(),
+            1,
+            "ended announced exactly once"
+        );
+        let after = rig.handle.get_queue().unwrap();
+        assert_eq!(after.items.len(), 3);
+        assert_eq!(after.item_ids, before.item_ids);
+        assert_eq!(after.current_index, Some(1));
+        assert_eq!(
+            after.revision,
+            before.revision + 1,
+            "only the auto-advance bumped the queue revision"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_track_ended_after_move_follows_edited_order() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(0), true)
+            .unwrap();
+        let before = rig.handle.get_queue().unwrap();
+        let id_b = before.item_ids[1].clone();
+        let moved = rig
+            .handle
+            .move_queue_item(id_b.as_str(), 2, before.revision as i64)
+            .unwrap();
+        assert_eq!(moved.current_index, Some(0));
+        assert_eq!(
+            moved
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c", "b"]
+        );
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 1);
+        let mut playback = rig.engine.snapshot();
+
+        rig.engine.push_event(track_ended(
+            playback.epoch,
+            playback.revision,
+            playback.request_id,
+            "a",
+        ));
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|state| state.playback.track_id.as_deref() == Some("c"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "TrackEnded must advance to the item that now follows the current one"
+        );
+        playback = rig.engine.snapshot();
+        assert_eq!(playback.track_id.as_deref(), Some("c"));
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.queue.current_index, Some(1));
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_repeat_modes_and_shuffle_flags_survive_edits() {
+        let rig = start_rig(&["a", "b", "c"]);
+        rig.handle
+            .set_queue(&ids(&["a", "b", "c"]), None, Some(1), true)
+            .unwrap(); // current b
+        rig.handle.set_repeat(RepeatMode::One).unwrap();
+        rig.handle.set_shuffle(true).unwrap();
+        let before = rig.handle.get_queue().unwrap();
+        assert_eq!(before.repeat, RepeatMode::One);
+        assert!(before.shuffle);
+        let current_id = before.item_ids[1].clone(); // b
+        let id_a = before.item_ids[0].clone();
+        let id_c = before.item_ids[2].clone();
+        let before_playback = rig.engine.snapshot();
+        let before_events = rig.sink.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+
+        // Shuffle-on move of a non-current item: no engine side effects.
+        let moved = rig
+            .handle
+            .move_queue_item(id_c.as_str(), 0, before.revision as i64)
+            .unwrap();
+        assert_eq!(moved.repeat, RepeatMode::One);
+        assert!(moved.shuffle);
+        assert_eq!(moved.items[moved.current_index.unwrap() as usize].id, "b");
+        assert_eq!(moved.item_ids[2], current_id); // b moved from 1 to 2
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations
+        );
+        assert_eq!(rig.sink.snapshot(), before_events);
+
+        // Remove a non-current item after the shuffle move.
+        let rev2 = moved.revision as i64;
+        let removed = rig.handle.remove_queue_item(id_a.as_str(), rev2).unwrap();
+        assert_eq!(removed.repeat, RepeatMode::One);
+        assert!(removed.shuffle);
+        assert_eq!(
+            removed
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c", "b"]
+        );
+        assert_eq!(removed.current_index, Some(1));
+        assert_eq!(removed.item_ids, vec![id_c, current_id.clone()]);
+        assert_eq!(rig.engine.snapshot(), before_playback);
+
+        // RepeatOne still means "next/previous stay on the current entry".
+        let next = rig.handle.next().unwrap();
+        assert_eq!(next.playback.track_id.as_deref(), Some("b"));
+        assert_eq!(next.queue.current_index, Some(1));
+        assert_eq!(next.queue.repeat, RepeatMode::One);
+        assert!(next.queue.shuffle);
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            2,
+            "initial set_queue load + RepeatOne next() load of the same item"
+        );
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_snapshots_always_include_aligned_item_ids() {
+        let rig = start_rig(&["a", "b"]);
+        let view = rig
+            .handle
+            .set_queue(&ids(&["a", "a", "b"]), None, Some(0), true)
+            .unwrap();
+        assert_queue_item_ids_aligned(&view.queue);
+        assert_eq!(view.queue.items.len(), 3);
+        assert_eq!(view.queue.item_ids.len(), 3);
+        assert_eq!(view.queue.items[0].id, view.queue.items[1].id);
+        assert_ne!(view.queue.item_ids[0], view.queue.item_ids[1]);
+        let initial_ids = view.queue.item_ids.clone();
+
+        let queue = rig.handle.get_queue().unwrap();
+        assert_queue_item_ids_aligned(&queue);
+        assert_eq!(queue.item_ids, initial_ids);
+
+        let state = rig.handle.get_state().unwrap();
+        assert_queue_item_ids_aligned(&state.queue);
+        assert_eq!(state.queue.item_ids, initial_ids);
+
+        let repeat = rig.handle.set_repeat(RepeatMode::All).unwrap();
+        assert_queue_item_ids_aligned(&repeat);
+        assert_eq!(repeat.item_ids, initial_ids);
+
+        let shuffle = rig.handle.set_shuffle(true).unwrap();
+        assert_queue_item_ids_aligned(&shuffle);
+        assert_eq!(shuffle.item_ids, initial_ids);
+
+        let next = rig.handle.next().unwrap();
+        assert_queue_item_ids_aligned(&next.queue);
+        assert_eq!(next.queue.item_ids, initial_ids);
+
+        let previous = rig.handle.previous().unwrap();
+        assert_queue_item_ids_aligned(&previous.queue);
+        assert_eq!(previous.queue.item_ids, initial_ids);
+
+        rig.handle.load("a", 0, true).unwrap();
+        let after_load = rig.handle.get_state().unwrap();
+        assert_queue_item_ids_aligned(&after_load.queue);
+        assert_eq!(after_load.queue.item_ids, initial_ids);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_shuffle_remove_then_next_follows_shuffled_order() {
+        let rig = start_rig(&["a", "b", "c", "d", "e"]);
+        let view = rig
+            .handle
+            .set_queue(&ids(&["a", "b", "c", "d", "e"]), None, Some(0), true)
+            .unwrap();
+        assert_queue_item_ids_aligned(&view.queue);
+        rig.handle.set_shuffle(true).unwrap();
+        let ordered = rig
+            .handle
+            .set_shuffle_order_for_test(vec![0, 3, 1, 4, 2])
+            .unwrap();
+        assert_queue_item_ids_aligned(&ordered);
+        let id_b = ordered.item_ids[1].clone();
+        let before_loads = rig.engine.load_count.load(Ordering::Relaxed);
+
+        let removed = rig
+            .handle
+            .remove_queue_item(id_b.as_str(), ordered.revision as i64)
+            .unwrap();
+        assert_queue_item_ids_aligned(&removed);
+        assert_eq!(
+            removed
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c", "d", "e"]
+        );
+        assert_eq!(removed.current_index, Some(0));
+
+        let next = rig.handle.next().unwrap();
+        assert_eq!(next.playback.track_id.as_deref(), Some("d"));
+        assert_eq!(next.queue.current_index, Some(2));
+        assert_eq!(
+            rig.engine.load_count.load(Ordering::Relaxed),
+            before_loads + 1
+        );
+        assert_queue_item_ids_aligned(&next.queue);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_shuffle_move_then_next_loads_selected_next() {
+        let rig = start_rig(&["a", "b", "c", "d", "e"]);
+        let view = rig
+            .handle
+            .set_queue(&ids(&["a", "b", "c", "d", "e"]), None, Some(0), true)
+            .unwrap();
+        let id_e = view.queue.item_ids[4].clone();
+        rig.handle.set_shuffle(true).unwrap();
+        let ordered = rig
+            .handle
+            .set_shuffle_order_for_test(vec![0, 3, 1, 4, 2])
+            .unwrap();
+        assert_queue_item_ids_aligned(&ordered);
+        let moved = rig
+            .handle
+            .move_queue_item(id_e.as_str(), 1, ordered.revision as i64)
+            .unwrap();
+        assert_queue_item_ids_aligned(&moved);
+        assert_eq!(
+            moved
+                .items
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "e", "b", "c", "d"]
+        );
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 1);
+
+        let next = rig.handle.next().unwrap();
+        assert_eq!(next.playback.track_id.as_deref(), Some("e"));
+        assert_eq!(next.queue.current_index, Some(1));
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+        assert_queue_item_ids_aligned(&next.queue);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_shuffle_move_then_track_ended_loads_selected_next() {
+        let rig = start_rig(&["a", "b", "c", "d", "e"]);
+        let view = rig
+            .handle
+            .set_queue(&ids(&["a", "b", "c", "d", "e"]), None, Some(0), true)
+            .unwrap();
+        let id_e = view.queue.item_ids[4].clone();
+        rig.handle.set_shuffle(true).unwrap();
+        let ordered = rig
+            .handle
+            .set_shuffle_order_for_test(vec![0, 3, 1, 4, 2])
+            .unwrap();
+        rig.handle
+            .move_queue_item(id_e.as_str(), 1, ordered.revision as i64)
+            .unwrap();
+
+        let playback = rig.engine.snapshot();
+        rig.engine.push_event(track_ended(
+            playback.epoch,
+            playback.revision,
+            playback.request_id,
+            "a",
+        ));
+        assert!(
+            wait_until(
+                || rig
+                    .handle
+                    .get_state()
+                    .map(|state| state.playback.track_id.as_deref() == Some("e"))
+                    .unwrap_or(false),
+                Duration::from_secs(2)
+            ),
+            "shuffle-moved next item must play when the current track ends"
+        );
+        let state = rig.handle.get_state().unwrap();
+        assert_eq!(state.playback.track_id.as_deref(), Some("e"));
+        assert_eq!(state.queue.current_index, Some(1));
+        assert_queue_item_ids_aligned(&state.queue);
+        assert_eq!(rig.engine.load_count.load(Ordering::Relaxed), 2);
+        assert_eq!(rig.sink.events_named("player:track-ended").len(), 1);
+
+        rig.shutdown();
+    }
+
+    #[test]
+    fn queue_edit_empty_and_single_item_boundaries() {
+        let rig = start_rig(&[]);
+        let empty = rig.handle.get_queue().unwrap();
+        assert_queue_item_ids_aligned(&empty);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.revision, 0);
+
+        let err = rig.handle.move_queue_item("qi-1", 0, 0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::NotFound);
+        assert_eq!(err.message, "queue item not found");
+        let err = rig.handle.remove_queue_item("qi-1", 0).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::NotFound);
+        assert_eq!(err.message, "queue item not found");
+        assert_eq!(rig.handle.get_queue().unwrap(), empty);
+        rig.shutdown();
+
+        let rig = start_rig(&["a"]);
+        let view = rig
+            .handle
+            .set_queue(&ids(&["a"]), None, Some(0), true)
+            .unwrap();
+        let id = view.queue.item_ids[0].clone();
+        let rev = view.queue.revision as i64;
+        let before_playback = rig.engine.snapshot();
+        let before_events = rig.sink.snapshot();
+        let before_mutations = rig.engine.mutation_count.load(Ordering::Relaxed);
+
+        let noop = rig.handle.move_queue_item(id.as_str(), 0, rev).unwrap();
+        assert_eq!(noop, view.queue);
+        assert_eq!(rig.handle.get_queue().unwrap(), view.queue);
+
+        let err = rig.handle.move_queue_item(id.as_str(), 1, rev).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert_eq!(err.message, "queue index is out of range");
+        assert_eq!(rig.engine.snapshot(), before_playback);
+        assert_eq!(
+            rig.engine.mutation_count.load(Ordering::Relaxed),
+            before_mutations
+        );
+        assert_eq!(rig.sink.snapshot(), before_events);
 
         rig.shutdown();
     }

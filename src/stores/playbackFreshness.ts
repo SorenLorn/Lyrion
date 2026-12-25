@@ -80,6 +80,7 @@ export function createEmptyQueue(): QueueSnapshot {
   return {
     revision: 0,
     currentIndex: null,
+    itemIds: [],
     items: [],
     context: null,
     repeat: "off",

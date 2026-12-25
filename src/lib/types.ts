@@ -5,6 +5,7 @@
  */
 
 export type Id = string;
+export type QueueItemId = string;
 
 export type ApiErrorCode =
   | "VALIDATION"
@@ -347,6 +348,7 @@ export interface QueueContext {
 export interface QueueSnapshot {
   revision: number;
   currentIndex: number | null;
+  itemIds: QueueItemId[];
   items: TrackSummary[];
   context: QueueContext | null;
   repeat: RepeatMode;

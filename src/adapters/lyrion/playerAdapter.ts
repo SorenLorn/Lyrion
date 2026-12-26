@@ -185,28 +185,6 @@ function createIdleFreshnessState(): PlaybackFreshnessState {
   });
 }
 
-function playbackEqual(a: PlaybackStateSnapshot, b: PlaybackStateSnapshot): boolean {
-  return (
-    a.status === b.status &&
-    a.buffering === b.buffering &&
-    a.trackId === b.trackId &&
-    a.positionMs === b.positionMs &&
-    a.atUnixMs === b.atUnixMs &&
-    a.durationMs === b.durationMs &&
-    a.epoch === b.epoch &&
-    a.revision === b.revision &&
-    a.requestId === b.requestId &&
-    a.errorRevision === b.errorRevision &&
-    a.volume === b.volume &&
-    a.muted === b.muted &&
-    a.outputDevice?.id === b.outputDevice?.id &&
-    a.outputDevice?.name === b.outputDevice?.name &&
-    a.error?.code === b.error?.code &&
-    a.error?.message === b.error?.message &&
-    a.error?.retryable === b.error?.retryable
-  );
-}
-
 function sameQueueContent(a: QueueSnapshot, b: QueueSnapshot): boolean {
   if (
     a.revision !== b.revision ||
@@ -321,30 +299,11 @@ export function createPlayerAdapter(bridge: IpcBridge = ipc): PlayerAdapter {
       notify();
       return true;
     }
-    // A command response can share the current (epoch, revision) with the
-    // state event it caused. Accept it only when it actually differs; older
-    // contexts are always ignored.
-    if (
-      context.epoch === freshness.known.epoch &&
-      context.revision === freshness.known.revision &&
-      !playbackEqual(freshness.playback, incoming)
-    ) {
-      freshness = {
-        ...freshness,
-        playback: incoming,
-        lastProgress: {
-          trackId: incoming.trackId,
-          positionMs: incoming.positionMs,
-          durationMs: incoming.durationMs,
-          atUnixMs: incoming.atUnixMs,
-          epoch: incoming.epoch,
-          revision: incoming.revision,
-          requestId: incoming.requestId,
-        },
-      };
-      notify();
-      return true;
-    }
+    // Only strictly newer `(epoch, revision)` contexts are accepted. A command
+    // response that shares the current context with an already-applied state
+    // event is redundant (or a stale/out-of-order response); accepting it here
+    // would let an older command response overwrite a newer authoritative
+    // snapshot. Equal or older contexts are ignored.
     return false;
   };
 

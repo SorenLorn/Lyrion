@@ -165,7 +165,7 @@ impl Default for EngineOptions {
 }
 
 /// Diagnostics snapshot readable without sending a command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AudioDiagnostics {
     pub underrun_frames: u64,
     pub submitted_frames: u64,

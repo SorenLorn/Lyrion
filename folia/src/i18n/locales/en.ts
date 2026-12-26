@@ -6395,7 +6395,10 @@ export default {
     "playNext": "Play next",
     "empty": "Queue is empty",
     "title": "Play Queue",
-    "shuffle": "Shuffle Queue"
+    "shuffle": "Shuffle Queue",
+    "cannotRemoveCurrent": "The song that is playing cannot be removed",
+    "lyrionUnsupported": "Queue editing is not available with Lyrion yet",
+    "cannotRemovePendingSync": "The queue is syncing; editing is temporarily unavailable"
   },
   "theme": {
     "switchToDark": "Switch to Dark Mode",

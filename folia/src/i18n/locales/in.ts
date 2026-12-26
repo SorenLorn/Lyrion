@@ -6393,7 +6393,10 @@ export default {
     "playNext": "Putar berikutnya",
     "empty": "Antrean kosong",
     "title": "Antrean Putar",
-    "shuffle": "Acak Antrean"
+    "shuffle": "Acak Antrean",
+    "cannotRemoveCurrent": "Lagu yang sedang diputar tidak dapat dihapus",
+    "lyrionUnsupported": "Pengeditan antrean belum tersedia dengan Lyrion",
+    "cannotRemovePendingSync": "Antrean sedang disinkronkan; pengeditan sementara tidak tersedia"
   },
   "theme": {
     "switchToDark": "Beralih ke Mode Gelap",

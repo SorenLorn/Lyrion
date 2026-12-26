@@ -40,6 +40,7 @@ import type {
 } from '../../../types/appPlayback';
 import { setStatusMessage as setStatusMsg } from '../../../stores/useStatusMessageStore';
 import { setActivePlaybackContext, setAudioSrc, setCachedCoverUrl, setCurrentLineIndex, setDuration, setIsFmMode, setPlayQueue, setPlayerState } from '../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../services/lyrionPlaybackBridge';
 import { useStableActionSurface } from '../../../hooks/useStableCallbacks';
 import { useTranslation } from 'react-i18next';
 import { usePlaybackStore } from '../../../stores/usePlaybackStore';
@@ -275,7 +276,7 @@ export function useStagePlaybackController({
         setLyrics(snapshot?.lyrics ?? null);
         setCachedCoverUrl(snapshot?.cachedCoverUrl ?? null);
         setAudioSrc(restoresSource ? null : snapshot?.audioSrc ?? null);
-        setPlayQueue(snapshot?.playQueue ?? []);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue(snapshot?.playQueue ?? []);
         setIsFmMode(snapshot?.isFmMode ?? false);
         setIsLyricsLoading(false);
         // Nothing sounds until the restored source lands: the autoplay intent above starts it then.
@@ -324,7 +325,7 @@ export function useStagePlaybackController({
         setLyrics(null);
         setCachedCoverUrl(null);
         setAudioSrc(null);
-        setPlayQueue(current => current.length === 0 ? current : []);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue(current => current.length === 0 ? current : []);
         setIsFmMode(false);
         setIsLyricsLoading(false);
         setPlayerState(PlayerState.IDLE);
@@ -640,7 +641,7 @@ export function useStagePlaybackController({
         setLyrics(parsedLyrics);
         setCachedCoverUrl(session.coverArtUrl || session.coverUrl || null);
         setAudioSrc(session.audioSrc);
-        setPlayQueue([]);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue([]);
         setIsFmMode(false);
         pendingResumeTimeRef.current = typeof options.resumeTime === 'number'
             ? Math.max(0, options.resumeTime)
@@ -728,7 +729,7 @@ export function useStagePlaybackController({
         loadedStageLyricsSessionRef.current = session.updatedAt;
         setCachedCoverUrl(session.coverUrl || null);
         setAudioSrc(null);
-        setPlayQueue([]);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue([]);
         setIsFmMode(false);
         setIsLyricsLoading(false);
         setLyrics(renderableLyrics);
@@ -816,7 +817,7 @@ export function useStagePlaybackController({
         makeSongCurrent(fallbackSong);
         setCachedCoverUrl(fallbackCoverUrl);
         setAudioSrc(null);
-        setPlayQueue([]);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue([]);
         setIsFmMode(false);
         setIsLyricsLoading(false);
         setLyrics(renderableLyrics);
@@ -1469,7 +1470,7 @@ export function useStagePlaybackController({
         makeSongCurrent(song);
         setCachedCoverUrl(track?.coverUrl ?? null);
         setAudioSrc(null);
-        setPlayQueue([]);
+        if (!isLyrionQueueWriteBlocked()) setPlayQueue([]);
         setIsFmMode(false);
         setIsLyricsLoading(false);
         setLyrics(nextLyrics);

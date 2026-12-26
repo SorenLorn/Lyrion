@@ -12,6 +12,7 @@ import {
     replacePlaybackSongWhereQueued,
 } from '../../../../utils/appPlaybackGuards';
 import { setAudioSrc, setCurrentSong, setPlayQueue, usePlaybackStore } from '../../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../../services/lyrionPlaybackBridge';
 import { askedSongKeyRef, startOfAskedSong } from '../currentSong';
 import { loadOnlineSongAudio } from '../source/songAudioSource';
 import { onlineFailureOf, type OnlineFailure } from '../../../../services/onlineMusic/failure/onlineFailureCase';
@@ -183,7 +184,7 @@ export const createOnlineRecoveryController = ({
                     // removed it, or a mod replaced the queue) is not put back in front of it.
                     const liveQueue = usePlaybackStore.getState().playQueue;
                     const resolvedQueue = replacePlaybackSongWhereQueued(liveQueue, resolvedSong);
-                    if (resolvedQueue) setPlayQueue(resolvedQueue);
+                    if (resolvedQueue && !isLyrionQueueWriteBlocked()) setPlayQueue(resolvedQueue);
                     void persistLastPlaybackCache(
                         resolvedSong,
                         resolvedQueue ?? liveQueue,

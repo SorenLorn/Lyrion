@@ -6395,7 +6395,10 @@ export default {
     "playNext": "Phát tiếp theo",
     "empty": "Hàng đợi trống",
     "title": "Hàng đợi phát",
-    "shuffle": "Xáo trộn hàng đợi"
+    "shuffle": "Xáo trộn hàng đợi",
+    "cannotRemoveCurrent": "Bài đang phát không thể bị xóa",
+    "lyrionUnsupported": "Chức năng chỉnh hàng đợi chưa hỗ trợ trên Lyrion",
+    "cannotRemovePendingSync": "Hàng đợi đang đồng bộ; tạm thời không thể chỉnh sửa"
   },
   "theme": {
     "switchToDark": "Chuyển sang chế độ tối",

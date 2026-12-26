@@ -7,6 +7,8 @@
  */
 import type { SongResult } from '../types';
 import type { QueueItemId } from '../../../src/lib/types';
+import i18n from '../i18n/config';
+import { sayStatusResult } from '../stores/useStatusMessageStore';
 
 export type LyrionPlaybackStateKind = 'IDLE' | 'PLAYING' | 'PAUSED';
 export type LyrionRepeatMode = 'off' | 'all' | 'one';
@@ -72,6 +74,29 @@ export function getLyrionPlaybackRuntime(): LyrionPlaybackRuntime | null {
 
 export function isLyrionPlaybackActive(): boolean {
   return activeRuntime !== null;
+}
+
+/**
+ * True when the Lyrion (Tauri) runtime owns playback and the queue. A Folia path that would write the
+ * main play queue directly must refuse and re-sync from Rust instead, so the UI queue, its item ids and
+ * the current row never drift from the authoritative engine.
+ */
+export function isLyrionQueueWriteBlocked(): boolean {
+  return isLyrionPlaybackActive();
+}
+
+/**
+ * Tells the user a queue write was refused because the Lyrion engine owns the queue, and re-syncs the
+ * authoritative snapshot so the UI shows Rust's queue rather than a stale frontend copy.
+ */
+export function reportLyrionQueueWriteUnsupported(): void {
+  sayStatusResult({
+    type: 'info',
+    text: i18n.t('queue.lyrionUnsupported', { defaultValue: 'Queue editing is not available with Lyrion yet' }),
+    channel: 'queue-edit',
+    durationMs: 1600,
+  });
+  void lyrionRefreshPlayback().catch(() => {});
 }
 
 export function lyrionPlaybackView(): LyrionPlaybackView | null {
@@ -158,7 +183,14 @@ export function rememberLyrionQueueEditMeta(
   playQueue: SongResult[],
   meta: LyrionQueueEditMeta,
 ): void {
-  queueMetaBySongs.set(playQueue, { revision: meta.revision, itemIds: [...meta.itemIds] });
+  const existing = queueMetaBySongs.get(playQueue);
+  const itemIds =
+    existing &&
+    existing.itemIds.length === meta.itemIds.length &&
+    existing.itemIds.every((id, index) => id === meta.itemIds[index])
+      ? existing.itemIds
+      : [...meta.itemIds];
+  queueMetaBySongs.set(playQueue, { revision: meta.revision, itemIds });
 }
 
 export function lyrionResolveQueueEditTarget(
@@ -172,6 +204,19 @@ export function lyrionResolveQueueEditTarget(
   const itemId = meta.itemIds[index];
   if (typeof itemId !== 'string' || itemId.length === 0) return null;
   return { queueItemId: itemId, expectedRevision: meta.revision };
+}
+
+/**
+ * The authoritative QueueItemId for every row of the rendered queue, in the same order, or null when
+ * this array is not the one the runtime mirrored (a copy, or a length mismatch). Reuses the same
+ * WeakMap as queue edits so row identity and edit targeting cannot disagree.
+ */
+export function lyrionResolveQueueItemIds(
+  playQueue: readonly SongResult[],
+): readonly QueueItemId[] | null {
+  const meta = queueMetaBySongs.get(playQueue as SongResult[]);
+  if (!meta || meta.itemIds.length !== playQueue.length) return null;
+  return meta.itemIds;
 }
 
 export function lyrionRemoveQueueItem(

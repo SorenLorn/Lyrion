@@ -22,6 +22,9 @@ type PlayerPanelAmbient = {
 
     isPanelOpen: boolean;
     coverUrl: string | null;
+    queueCurrentItem: UnifiedPanelProps['queue']['currentQueueItem'];
+    queueIdentityStatus: UnifiedPanelProps['queue']['queueIdentityStatus'];
+    queueItemIds: UnifiedPanelProps['queue']['queueItemIds'];
     isLiked: boolean;
     hasLyrics: boolean;
     defaultTheme: UnifiedPanelProps['playback']['defaultTheme'];
@@ -113,6 +116,9 @@ export const buildPlayerPanelModel = ({
     handleDirectHomeFromPanel,
     coverUrl,
     currentSong,
+    queueCurrentItem,
+    queueIdentityStatus,
+    queueItemIds,
     handleAlbumSelect,
     handleArtistSelect,
     effectiveLoopMode,
@@ -254,6 +260,9 @@ export const buildPlayerPanelModel = ({
         },
         queue: {
             playQueue,
+            currentQueueItem: queueCurrentItem,
+            queueIdentityStatus,
+            queueItemIds,
             onPlaySong: playSong,
             queueScrollRef,
             onShuffle: shuffleQueue,

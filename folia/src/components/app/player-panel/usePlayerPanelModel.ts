@@ -12,6 +12,7 @@ import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSetting
 import { usePlayerChromeSettingsStore } from '../../../stores/usePlayerChromeSettingsStore';
 import { useOnlineProviderAccountStore } from '../../../stores/useOnlineProviderAccountStore';
 import { selectDisplayCoverUrl, selectDisplayLyrics, selectDisplayPlayerState, usePlaybackStore } from '../../../stores/usePlaybackStore';
+import { lyrionResolveQueueItemIds } from '../../../services/lyrionPlaybackBridge';
 import type { LocalSong, SongResult } from '../../../types';
 import type { LocalLibraryCatalogSnapshot } from '../../../hooks/useLocalLibraryCatalog';
 import type { CollectionNavigationOrigin } from '../../../stores/useCollectionNavigationStore';
@@ -65,6 +66,12 @@ export const usePlayerPanelModel = ({
     const transparentPlayerBackground = usePlayerChromeSettingsStore(state => state.transparentPlayerBackground);
     const showOpenPanelCloseButton = usePlayerChromeSettingsStore(state => state.showOpenPanelCloseButton);
     const currentSong = usePlaybackStore(state => state.currentSong);
+    const rawPlayQueue = usePlaybackStore(state => state.playQueue);
+    const queueCurrentItem = usePlaybackStore(state => state.queueCurrentItem);
+    const queueIdentityStatus = usePlaybackStore(state => state.queueIdentityStatus);
+    // The display queue is a 1:1 map of the store's queue, so the authoritative
+    // QueueItemIds resolved from the store array line up with the rendered rows.
+    const queueItemIds = lyrionResolveQueueItemIds(rawPlayQueue);
     // Only the FM tab's play button reads it, so the shown state, not the raw one.
     const playerState = usePlaybackStore(selectDisplayPlayerState);
     const isFmMode = usePlaybackStore(state => state.isFmMode);
@@ -106,6 +113,9 @@ export const usePlayerPanelModel = ({
     return useMemo(() => buildPlayerPanelModel({
         ...deps,
         ...collectionEntries,
+        queueCurrentItem,
+        queueIdentityStatus,
+        queueItemIds,
         isPanelOpen,
         coverUrl: displayCoverUrl,
         isLiked,
@@ -142,6 +152,9 @@ export const usePlayerPanelModel = ({
         visualizerMode,
         transparentPlayerBackground,
         currentSong,
+        queueCurrentItem,
+        queueIdentityStatus,
+        queueItemIds,
         lyricTimelineOffsetMs,
         replayGainMode,
         isFmMode,

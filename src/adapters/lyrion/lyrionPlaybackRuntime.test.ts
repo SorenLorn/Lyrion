@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => {
   const playbackState: Record<string, unknown> = {
     playQueue: [],
     currentSong: null,
+    queueCurrentItem: null,
+    queueIdentityStatus: "web",
     audioSrc: null,
     playerState: "IDLE",
     isLoadingToPlay: false,
@@ -165,6 +167,8 @@ describe("lyrion playback runtime queue editing integration", () => {
     vi.clearAllMocks();
     mocks.playbackState.playQueue = [];
     mocks.playbackState.currentSong = null;
+    mocks.playbackState.queueCurrentItem = null;
+    mocks.playbackState.queueIdentityStatus = "web";
     mocks.audioState.volume = 1;
     mocks.audioState.isMuted = false;
     mocks.audioState.loopMode = "off";
@@ -207,11 +211,16 @@ describe("lyrion playback runtime queue editing integration", () => {
     const uninstall = runtimeModule.installLyrionPlaybackRuntime({ playerAdapter: adapter });
     try {
       expect(bridge.isLyrionPlaybackActive()).toBe(true);
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-valid");
       const liveQueue = mocks.playbackState.playQueue as unknown[];
       expect(liveQueue).toHaveLength(3);
       expect(mocks.makeSongCurrent).toHaveBeenCalledWith(
         expect.objectContaining({ title: "Second A" }),
       );
+      expect(mocks.playbackState.queueCurrentItem).toEqual({
+        index: 2,
+        itemId: "qi-a2",
+      });
       expect(bridge.lyrionResolveQueueEditTarget(liveQueue, 0)).toEqual({
         queueItemId: "qi-a1",
         expectedRevision: 5,
@@ -236,6 +245,10 @@ describe("lyrion playback runtime queue editing integration", () => {
       expect(bridge.lyrionResolveQueueEditTarget(liveQueue, 0)).toEqual({
         queueItemId: "qi-a1",
         expectedRevision: 6,
+      });
+      expect(mocks.playbackState.queueCurrentItem).toEqual({
+        index: 2,
+        itemId: "qi-a2",
       });
 
       // Sequence change replaces the store array; the old rendered array keeps
@@ -262,6 +275,34 @@ describe("lyrion playback runtime queue editing integration", () => {
         queueItemId: "qi-b",
         expectedRevision: 7,
       });
+      expect(mocks.playbackState.queueCurrentItem).toEqual({
+        index: 0,
+        itemId: "qi-b",
+      });
+
+      // Moving the current duplicate-track entry keeps its QueueItemId and
+      // moves the authoritative index with it.
+      snapshot = {
+        ...snapshot,
+        trackId: "track-a",
+        currentIndex: 0,
+        queue: makeQueueSnapshot({
+          revision: 8,
+          currentIndex: 0,
+          items: [trackASecond, trackAFirst, trackB],
+          itemIds: ["qi-a2", "qi-a1", "qi-b"],
+        }),
+      };
+      emit();
+      expect(mocks.playbackState.queueCurrentItem).toEqual({
+        index: 0,
+        itemId: "qi-a2",
+      });
+      expect((mocks.playbackState.playQueue as Array<{ title?: string }>).map((song) => song.title)).toEqual([
+        "Second A",
+        "First A",
+        "Track B",
+      ]);
 
       const runtime = bridge.getLyrionPlaybackRuntime();
       expect(runtime).not.toBeNull();
@@ -271,8 +312,80 @@ describe("lyrion playback runtime queue editing integration", () => {
       expect(adapter.moveQueueItem).toHaveBeenCalledWith("qi-b", 2, 8);
       await runtime?.refresh();
       expect(adapter.refresh).toHaveBeenCalledTimes(1);
+
+      snapshot = {
+        ...snapshot,
+        trackId: null,
+        currentIndex: null,
+        queue: makeQueueSnapshot({ revision: 9, currentIndex: null, items: [], itemIds: [] }),
+      };
+      emit();
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: null, itemId: null });
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-none");
     } finally {
       uninstall();
     }
+    expect(mocks.playbackState.queueCurrentItem).toBeNull();
+    expect(mocks.playbackState.queueIdentityStatus).toBe("web");
+  });
+
+  it("fails closed while the adapter is not ready or sync is pending, then restores identity", async () => {
+    let snapshot = makeSnapshot(
+      makeQueueSnapshot({
+        revision: 1,
+        currentIndex: 0,
+        items: [trackB],
+        itemIds: ["qi-b"],
+      }),
+      "track-b",
+      0,
+    );
+    const listeners = new Set<() => void>();
+    const adapter = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      getPositionSeconds: () => 0,
+      refresh: vi.fn(async () => {}),
+      removeQueueItem: vi.fn(async () => snapshot.queue),
+      moveQueueItem: vi.fn(async () => snapshot.queue),
+    };
+    const emit = () => {
+      for (const listener of [...listeners]) listener();
+    };
+
+    snapshot = { ...snapshot, connection: "loading", syncPending: false };
+    const uninstall = runtimeModule.installLyrionPlaybackRuntime({ playerAdapter: adapter });
+    try {
+      // Not ready yet: fail closed.
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-invalid");
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: null, itemId: null });
+
+      // Ready: accurate identity.
+      snapshot = { ...snapshot, connection: "ready", syncPending: false };
+      emit();
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-valid");
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: 0, itemId: "qi-b" });
+
+      // Pending sync: fail closed again.
+      snapshot = { ...snapshot, syncPending: true };
+      emit();
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-invalid");
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: null, itemId: null });
+
+      // Recovered: identity restored from the new snapshot.
+      snapshot = { ...snapshot, syncPending: false };
+      emit();
+      expect(mocks.playbackState.queueIdentityStatus).toBe("lyrion-valid");
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: 0, itemId: "qi-b" });
+    } finally {
+      uninstall();
+    }
+    expect(mocks.playbackState.queueIdentityStatus).toBe("web");
+    expect(mocks.playbackState.queueCurrentItem).toBeNull();
   });
 });

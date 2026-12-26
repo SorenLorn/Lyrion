@@ -6393,7 +6393,10 @@ export default {
     "playNext": "下一首播放",
     "empty": "播放列表为空",
     "title": "播放队列",
-    "shuffle": "打乱队列"
+    "shuffle": "打乱队列",
+    "cannotRemoveCurrent": "正在播放的歌曲无法删除",
+    "lyrionUnsupported": "Lyrion 模式下暂不支持编辑队列",
+    "cannotRemovePendingSync": "队列正在同步，暂时无法编辑"
   },
   "theme": {
     "switchToDark": "切换到深色模式",

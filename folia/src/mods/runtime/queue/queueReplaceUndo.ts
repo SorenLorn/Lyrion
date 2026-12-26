@@ -5,6 +5,7 @@ import type { SongResult } from '@/types';
 import { replacePlayQueue, selectDisplaySong, usePlaybackStore } from '@/stores/usePlaybackStore';
 import { setStatusMessage } from '@/stores/useStatusMessageStore';
 import { noteWholeQueueWrite, setYieldedQueueListener } from '@/services/wholeQueueWrites';
+import { isLyrionQueueWriteBlocked, reportLyrionQueueWriteUnsupported } from '@/services/lyrionPlaybackBridge';
 import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
 import { foliumModName } from '../clientLoader';
 import { resolveFoliumQueueKind } from '../hostQueue';
@@ -149,6 +150,10 @@ export const undoFoliumQueueReplace = (): boolean => {
     const currentKey = state.currentSong ? getPlaybackSongKey(state.currentSong) : null;
     const isFmMode = held.isFmMode && displayedKeyOf(state) === held.displayedKey && currentKey === held.displayedKey;
     dropFoliumQueueWriter();
+    if (isLyrionQueueWriteBlocked()) {
+        reportLyrionQueueWriteUnsupported();
+        return false;
+    }
     noteWholeQueueWrite();
     replacePlayQueue(held.queue, isFmMode);
     // Saved now, in place of a save of the replacement still waiting.

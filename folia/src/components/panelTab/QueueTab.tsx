@@ -12,6 +12,8 @@ import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import { queueIndexOfKey } from '../../utils/playbackNeighbors';
 import { EmptyState } from './shell/EmptyState';
 import { PanelIconButton } from './shell/PanelIconButton';
+import type { QueueCurrentItemIdentity, QueueIdentityStatus } from '../../stores/usePlaybackStore';
+import type { QueueItemId } from '../../../../src/lib/types';
 
 // src/components/panelTab/QueueTab.tsx
 // The panel's queue tab: a line with the number of songs and the queue's own buttons, then the
@@ -30,6 +32,12 @@ const FADE = 'linear-gradient(#000 calc(100% - 32px), transparent)';
 
 interface QueueTabProps {
     playQueue: SongResult[];
+    /** Authoritative row identity from the host (Lyrion); absent in Web mode. */
+    currentQueueItem?: QueueCurrentItemIdentity | null;
+    /** How the current row's identity is known (Web, Lyrion valid/none/invalid). */
+    queueIdentityStatus: QueueIdentityStatus;
+    /** Per-row authoritative QueueItemIds from the host, in the same order as playQueue. */
+    queueItemIds: readonly QueueItemId[] | null;
     currentSong: SongResult | null;
     onPlaySong: (song: SongResult, queue: SongResult[]) => void;
     queueScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -47,9 +55,21 @@ interface QueueTabProps {
     isDaylight?: boolean;
 }
 
+type QueueIdentityView =
+    | { mode: 'web' }
+    | { mode: 'lyrion-none' }
+    | { mode: 'lyrion-invalid' }
+    | {
+          mode: 'lyrion-valid';
+          currentIndex: number;
+          currentItemId: QueueItemId;
+          itemIds: readonly QueueItemId[];
+      };
+
 type QueueRowProps = {
     playQueue: SongResult[];
     currentSongKey: string | null;
+    queueIdentity: QueueIdentityView;
     onPlaySong: QueueTabProps['onPlaySong'];
     onMoveSongToNext: QueueTabProps['onMoveSongToNext'];
     onMoveSongToEnd: QueueTabProps['onMoveSongToEnd'];
@@ -60,7 +80,46 @@ type QueueRowProps = {
         playNext: string;
         moveToEnd: string;
         remove: string;
+        cannotRemoveCurrent: string;
+        cannotRemovePendingSync: string;
     };
+};
+
+/**
+ * Resolves the identity state for the rendered queue. Web mode keeps the song-key fallback;
+ * Lyrion never falls back to it. A valid Lyrion identity needs the authoritative current item
+ * and every row's QueueItemId; anything inconsistent fails closed.
+ */
+const resolveQueueIdentityView = (
+    status: QueueIdentityStatus,
+    currentQueueItem: QueueCurrentItemIdentity | null | undefined,
+    queueLength: number,
+    queueItemIds: readonly QueueItemId[] | null | undefined,
+): QueueIdentityView => {
+    if (status === 'web') return { mode: 'web' };
+    if (status === 'lyrion-none') return { mode: 'lyrion-none' };
+    if (status === 'lyrion-invalid') return { mode: 'lyrion-invalid' };
+    if (!queueItemIds || queueItemIds.length !== queueLength) {
+        return { mode: 'lyrion-invalid' };
+    }
+    const index = currentQueueItem?.index;
+    const itemId = currentQueueItem?.itemId;
+    if (
+        typeof index !== 'number' ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        index >= queueLength ||
+        typeof itemId !== 'string' ||
+        itemId.length === 0
+    ) {
+        return { mode: 'lyrion-invalid' };
+    }
+    // The authoritative current item must be present in the rendered queue. If it
+    // is not, the queue and identity disagree: fail closed.
+    if (!queueItemIds.includes(itemId)) {
+        return { mode: 'lyrion-invalid' };
+    }
+    return { mode: 'lyrion-valid', currentIndex: index, currentItemId: itemId, itemIds: queueItemIds };
 };
 
 // Kept outside QueueTab so track changes update row data without remounting hovered action buttons.
@@ -70,6 +129,7 @@ const QueueRow = ({
     ariaAttributes,
     playQueue,
     currentSongKey,
+    queueIdentity,
     onPlaySong,
     onMoveSongToNext,
     onMoveSongToEnd,
@@ -77,7 +137,23 @@ const QueueRow = ({
     labels,
 }: RowComponentProps<QueueRowProps>): React.ReactElement => {
     const song = playQueue[index];
-    const isActive = currentSongKey === getPlaybackSongKey(song);
+    const rowItemId = queueIdentity.mode === 'lyrion-valid' ? queueIdentity.itemIds[index] ?? null : null;
+    const isActive =
+        queueIdentity.mode === 'web'
+            ? currentSongKey === getPlaybackSongKey(song)
+            : queueIdentity.mode === 'lyrion-valid'
+                ? queueIdentity.currentIndex === index && rowItemId !== null && rowItemId === queueIdentity.currentItemId
+                : false;
+    const deleteLockReason: 'current' | 'pendingSync' | null =
+        queueIdentity.mode === 'lyrion-invalid'
+            ? 'pendingSync'
+            : queueIdentity.mode === 'lyrion-valid'
+                ? rowItemId === null
+                    ? 'pendingSync'
+                    : rowItemId === queueIdentity.currentItemId
+                        ? 'current'
+                        : null
+                : null;
     const isUnavailable = isSongShownUnplayable(song);
     const tag = getSongTag(song, labels);
 
@@ -104,24 +180,36 @@ const QueueRow = ({
             {/* No width until the pointer or the keyboard is on the row, so a long name has the whole row. Tab changes the panel's tab, so the keyboard does not walk into a row: the actions are the pointer's, as before. */}
             <div className="st-t-fast flex w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-opacity group-focus-within:ml-2 group-focus-within:w-auto group-focus-within:opacity-100 group-hover:ml-2 group-hover:w-auto group-hover:opacity-100">
                 {[
-                    { label: labels.playNext, icon: ListPlus, action: onMoveSongToNext },
-                    { label: labels.moveToEnd, icon: ListEnd, action: onMoveSongToEnd },
-                    { label: labels.remove, icon: Trash2, action: onRemoveSong },
-                ].map(({ label, icon: Icon, action }) => (
-                    <PanelIconButton
-                        key={label}
-                        size="s"
-                        label={label}
-                        onClick={(event) => {
-                            event.stopPropagation();
-                            if (event.detail > 0) {
-                                event.currentTarget.blur();
-                            }
-                            action(index);
-                        }}
-                    >
-                        <Icon size={15} />
-                    </PanelIconButton>
+                    { key: 'playNext', label: labels.playNext, icon: ListPlus, action: onMoveSongToNext, disabled: false },
+                    { key: 'moveToEnd', label: labels.moveToEnd, icon: ListEnd, action: onMoveSongToEnd, disabled: false },
+                    {
+                        key: 'remove',
+                        label: deleteLockReason === 'pendingSync'
+                            ? labels.cannotRemovePendingSync
+                            : deleteLockReason === 'current'
+                                ? labels.cannotRemoveCurrent
+                                : labels.remove,
+                        icon: Trash2,
+                        action: onRemoveSong,
+                        disabled: deleteLockReason !== null,
+                    },
+                ].map(({ key, label, icon: Icon, action, disabled }) => (
+                    <span key={key} className="inline-flex" onClick={(event) => event.stopPropagation()}>
+                        <PanelIconButton
+                            size="s"
+                            label={label}
+                            disabled={disabled}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                if (event.detail > 0) {
+                                    event.currentTarget.blur();
+                                }
+                                action(index);
+                            }}
+                        >
+                            <Icon size={15} />
+                        </PanelIconButton>
+                    </span>
                 ))}
             </div>
         </div>
@@ -130,6 +218,9 @@ const QueueRow = ({
 
 const QueueTab: React.FC<QueueTabProps> = ({
     playQueue,
+    currentQueueItem,
+    queueIdentityStatus,
+    queueItemIds,
     currentSong,
     onPlaySong,
     queueScrollRef,
@@ -147,6 +238,17 @@ const QueueTab: React.FC<QueueTabProps> = ({
     const { t } = useTranslation();
     const reduced = useKitReducedMotion();
     const currentSongKey = currentSong ? getPlaybackSongKey(currentSong) : null;
+    const queueIdentity = React.useMemo(
+        () => resolveQueueIdentityView(queueIdentityStatus, currentQueueItem, playQueue.length, queueItemIds),
+        [queueIdentityStatus, currentQueueItem, playQueue.length, queueItemIds],
+    );
+    const activeRowIndex =
+        queueIdentity.mode === 'web'
+            ? (currentSongKey ? queueIndexOfKey(playQueue, currentSongKey) : -1)
+            : queueIdentity.mode === 'lyrion-valid' &&
+              queueIdentity.itemIds[queueIdentity.currentIndex] === queueIdentity.currentItemId
+                ? queueIdentity.currentIndex
+                : -1;
     // As tall as its rows up to the most it shows; never under two rows, so in a very low window
     // the tab scrolls instead.
     const rowsPx = Math.min(playQueue.length * ROW_PX, LIST_MAX_PX);
@@ -161,6 +263,7 @@ const QueueTab: React.FC<QueueTabProps> = ({
     const rowProps = React.useMemo<QueueRowProps>(() => ({
         playQueue,
         currentSongKey,
+        queueIdentity,
         onPlaySong,
         onMoveSongToNext,
         onMoveSongToEnd,
@@ -171,8 +274,11 @@ const QueueTab: React.FC<QueueTabProps> = ({
             playNext: t('queue.playNext'),
             moveToEnd: t('queue.moveToEnd'),
             remove: t('queue.remove'),
+            cannotRemoveCurrent: t('queue.cannotRemoveCurrent'),
+            cannotRemovePendingSync: t('queue.cannotRemovePendingSync'),
         },
     }), [
+        queueIdentity,
         currentSongKey,
         onMoveSongToEnd,
         onMoveSongToNext,
@@ -205,8 +311,8 @@ const QueueTab: React.FC<QueueTabProps> = ({
 
     // Auto-scroll to current song
     React.useEffect(() => {
-        if (shouldScrollToCurrent && currentSongKey && listRef.current) {
-            const currentIndex = queueIndexOfKey(playQueue, currentSongKey);
+        if (shouldScrollToCurrent && activeRowIndex >= 0 && listRef.current) {
+            const currentIndex = activeRowIndex;
             if (currentIndex >= 0) {
                 const isInitialMount = isInitialMountRef.current;
                 const songChanged = lastScrolledIndexRef.current !== currentIndex && lastScrolledIndexRef.current !== -1;
@@ -229,7 +335,7 @@ const QueueTab: React.FC<QueueTabProps> = ({
                 }, delay);
             }
         }
-    }, [shouldScrollToCurrent, currentSongKey, playQueue, listRef, reduced]);
+    }, [shouldScrollToCurrent, activeRowIndex, playQueue, listRef, reduced]);
 
     const handleSavePlaylist = async () => {
         if (!onSaveCurrentQueueAsPlaylist) {

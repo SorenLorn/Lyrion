@@ -9,6 +9,7 @@ import { getLocalLibraryCatalogSnapshot } from '../../../services/localLibraryEn
 import { withLocalAlbumCovers } from '../../../library/core/collection/cover/localAlbumCovers.service';
 import { localCollectionCovers } from '../../../library/core/collection/cover/localCollectionCovers.service';
 import { setCurrentSong, setPlayQueue, usePlaybackStore } from '../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../services/lyrionPlaybackBridge';
 
 // src/components/app/playback/useLocalAlbumCoverSync.ts
 // Keeps the album cover lent to local songs without one of their own (services/playbackAdapters
@@ -40,7 +41,9 @@ const patchShownSong = (catalog: LocalLibraryDisplayCatalog) => {
 const patchQueue = (catalog: LocalLibraryDisplayCatalog) => {
     const { playQueue } = usePlaybackStore.getState();
     if (applyLocalAlbumCoverFallbackToQueue(playQueue, catalog) === playQueue) return;
-    setPlayQueue(previous => applyLocalAlbumCoverFallbackToQueue(previous, catalog));
+    if (!isLyrionQueueWriteBlocked()) {
+        setPlayQueue(previous => applyLocalAlbumCoverFallbackToQueue(previous, catalog));
+    }
 };
 
 export const useLocalAlbumCoverSync = (localSongs: readonly LocalSong[]): void => {

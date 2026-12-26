@@ -2,6 +2,7 @@ import type { LocalSong, SongResult } from '../../../../types';
 import { getLocalSongCoverCacheKey } from '../../../../services/coverCache';
 import { buildLocalQueue, isLocalAlbumCoverFallback, type LocalLibraryDisplayCatalog } from '../../../../services/playbackAdapters';
 import { usePlaybackStore } from '../../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../../services/lyrionPlaybackBridge';
 import {
     getPlaybackSongKey,
     isLocalPlaybackSong,
@@ -80,11 +81,13 @@ export const refreshShownLocalSong = async (
     setCurrentSong(previous => (
         previous && getPlaybackSongKey(previous) === songKey && !sameContent(previous, rebuilt) ? rebuilt : previous
     ));
-    setPlayQueue(previous => (
-        previous.some(song => getPlaybackSongKey(song) === songKey && !sameContent(song, rebuilt))
-            ? replacePlaybackSongWhereQueued(previous, rebuilt) ?? previous
-            : previous
-    ));
+    if (!isLyrionQueueWriteBlocked()) {
+        setPlayQueue(previous => (
+            previous.some(song => getPlaybackSongKey(song) === songKey && !sameContent(song, rebuilt))
+                ? replacePlaybackSongWhereQueued(previous, rebuilt) ?? previous
+                : previous
+        ));
+    }
 
     const [coverDone] = await Promise.all([
         showPickedCover(songKey, record, rebuilt, deps, isLatestRefresh),

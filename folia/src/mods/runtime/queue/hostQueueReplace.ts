@@ -1,4 +1,5 @@
 import { usePersonalFmModeStore } from '@/stores/usePersonalFmModeStore';
+import { isLyrionQueueWriteBlocked } from '@/services/lyrionPlaybackBridge';
 import type { SongResult } from '@/types';
 import { replacePlayQueue, selectIsShowingTail, usePlaybackStore } from '@/stores/usePlaybackStore';
 import { noteWholeQueueWrite } from '@/services/wholeQueueWrites';
@@ -107,6 +108,8 @@ export const replaceFoliumQueue = (modId: string, refs: readonly string[], expec
     const version = readFoliumQueueVersion(state.playQueue, kind);
     // The Stage holds the main queue in its own snapshot, which this does not touch.
     if (kind === 'stage') return refused('stage', version);
+    // The Lyrion engine owns the queue: a mod's whole-queue replace would desync the UI from Rust.
+    if (isLyrionQueueWriteBlocked()) return refused('lyrion', version);
     // Mid-blend the queue has moved on to the arriving song while the picture still shows the outgoing
     // one: a mirror built from what the mod saw would be a song off.
     if (selectIsShowingTail(state)) return refused('transition', version);

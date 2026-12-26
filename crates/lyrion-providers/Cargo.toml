@@ -9,14 +9,6 @@ rust-version.workspace = true
 
 [dependencies]
 lyrion-core = { path = "../lyrion-core" }
-async-trait.workspace = true
-reqwest.workspace = true
-md-5.workspace = true
-url.workspace = true
-keyring.workspace = true
-tokio.workspace = true
-futures-util.workspace = true
-bytes.workspace = true
 lofty.workspace = true
 walkdir.workspace = true
 sha2.workspace = true

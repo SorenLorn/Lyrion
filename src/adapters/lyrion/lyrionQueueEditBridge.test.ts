@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
+vi.mock("../../../folia/src/i18n/config", () => ({
+  default: { t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key },
+}));
+
 type Song = { id: string };
 type QueueSongs = Song[];
 type LyrionQueueEditTarget = { queueItemId: string; expectedRevision: number };

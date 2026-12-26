@@ -4,6 +4,7 @@ import { PlayerState, type ActiveLocalLyricsSource, type LyricData, type Playbac
 import { createCoverUrlResolver } from '../components/app/playback/createCoverUrlResolver';
 import type { AutomixTransitionEnd } from '../services/automix/automixSession';
 import type { PlaybackRoute } from '../types/hifi';
+import type { QueueItemId } from '../../../src/lib/types';
 
 /** The now-playing picture, frozen for as long as a transition is running. */
 export interface TransitionDisplay {
@@ -14,6 +15,26 @@ export interface TransitionDisplay {
     /** Held for the same reason, or the progress bar reads the old position against a new length. */
     duration: number;
 }
+
+/**
+ * Authoritative identity of the current play-queue row. `null` means the host
+ * has no queue-item identity (Web mode); an object with null fields means the
+ * authority reports that the queue has no current item.
+ */
+export type QueueCurrentItemIdentity = {
+    index: number | null;
+    itemId: QueueItemId | null;
+};
+
+/**
+ * How the current play-queue row's identity is known:
+ * - `web`: no host identity (Web mode); highlight by song key, no delete lock.
+ * - `lyrion-valid`: the Lyrion snapshot gives a valid current QueueItemId.
+ * - `lyrion-none`: the Lyrion snapshot says the queue has no current item.
+ * - `lyrion-invalid`: the Lyrion host owns the queue, but identity is temporarily
+ *   missing/inconsistent/pending sync; fail closed.
+ */
+export type QueueIdentityStatus = 'web' | 'lyrion-valid' | 'lyrion-none' | 'lyrion-invalid';
 
 // src/stores/usePlaybackStore.ts
 // What is playing, and what the listener is being shown while it plays.
@@ -59,6 +80,8 @@ type PlaybackStoreState = {
      */
     handoffLineIndex: number;
     playQueue: SongResult[];
+    queueCurrentItem: QueueCurrentItemIdentity | null;
+    queueIdentityStatus: QueueIdentityStatus;
     activePlaybackContext: PlaybackContext;
     isFmMode: boolean;
     replayGainMode: ReplayGainMode;
@@ -134,6 +157,8 @@ export const usePlaybackStore = create<PlaybackStoreState>((set, get) => ({
     currentLineIndex: -1,
     handoffLineIndex: -1,
     playQueue: [],
+    queueCurrentItem: null,
+    queueIdentityStatus: 'web',
     activePlaybackContext: 'main',
     isFmMode: false,
     replayGainMode: readStoredReplayGainMode(),
@@ -157,7 +182,11 @@ export const usePlaybackStore = create<PlaybackStoreState>((set, get) => ({
     endLoadingToPlay: () => set({ isLoadingToPlay: false }),
     setCurrentLineIndex: (next) => set({ currentLineIndex: resolve(next, get().currentLineIndex) }),
     setHandoffLineIndex: (next) => set({ handoffLineIndex: resolve(next, get().handoffLineIndex) }),
-    setPlayQueue: (next) => set({ playQueue: resolve(next, get().playQueue) }),
+    setPlayQueue: (next) => set((state) => ({
+        playQueue: resolve(next, state.playQueue),
+        queueCurrentItem: null,
+        queueIdentityStatus: state.queueIdentityStatus === 'web' ? 'web' : 'lyrion-invalid',
+    })),
     setActivePlaybackContext: (next) => set({ activePlaybackContext: resolve(next, get().activePlaybackContext) }),
     setIsFmMode: (next) => set({ isFmMode: resolve(next, get().isFmMode) }),
     setReplayGainMode: (next) => set({ replayGainMode: resolve(next, get().replayGainMode) }),
@@ -167,7 +196,12 @@ export const usePlaybackStore = create<PlaybackStoreState>((set, get) => ({
     setTransitionDisplay: (next) => set({ transitionDisplay: resolve(next, get().transitionDisplay) }),
     setPlaybackRoute: (next) => set({ playbackRoute: resolve(next, get().playbackRoute) }),
     releaseTransitionDisplay: (end) => set({ transitionDisplay: null, transitionEnd: end }),
-    replacePlayQueue: (queue, isFmMode) => set({ playQueue: queue, isFmMode }),
+    replacePlayQueue: (queue, isFmMode) => set((state) => ({
+        playQueue: queue,
+        isFmMode,
+        queueCurrentItem: null,
+        queueIdentityStatus: state.queueIdentityStatus === 'web' ? 'web' : 'lyrion-invalid',
+    })),
 }));
 
 // ---- module-level setters ----

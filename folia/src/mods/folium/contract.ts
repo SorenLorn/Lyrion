@@ -317,7 +317,8 @@ export type FoliumQueueReplaceRefusal =
     | 'stale-version'
     | 'stale-ref'
     | 'not-queueable'
-    | 'rate-limited';
+    | 'rate-limited'
+    | 'lyrion';
 
 /** Folium 1.7: `replaceQueue` replaced the queue, or found it already as asked. Frozen. */
 export interface FoliumQueueReplaced {

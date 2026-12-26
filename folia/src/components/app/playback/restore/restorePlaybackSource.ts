@@ -39,6 +39,7 @@ import { getSongCoverUrl } from '../../../../services/onlineMusic/songMetadata';
 import { useOnlineProviderAccountStore } from '../../../../stores/useOnlineProviderAccountStore';
 import { updateStatusChannel } from '../../../../stores/useStatusMessageStore';
 import { setActiveLocalLyricsSource, setAudioSrc, setCachedCoverUrl, setCurrentSong, setDuration, usePlaybackStore } from '../../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../../services/lyrionPlaybackBridge';
 import { askedSongKeyRef, keepSongsOfProvidersStanding, providerDropsSoFar, replaceShownSong } from '../currentSong';
 import { onlineFailureToast } from '../source/onlineFailureToast';
 import { loadLocalSongAudio, loadLocalSongHifiSource, loadNavidromeSongAudio, loadOnlineSongAudio } from '../source/songAudioSource';
@@ -440,7 +441,7 @@ const restoreSourceForSong = async (
             return { ...prev, replayGain: restoredSong.replayGain };
         });
         const restoredQueue = queueAfterRestore(restoredSong, () => replacePlaybackSongInQueue(queue || [restoredSong], restoredSong));
-        if (restoredQueue.write) setPlayQueue?.(restoredQueue.write);
+        if (restoredQueue.write && !isLyrionQueueWriteBlocked()) setPlayQueue?.(restoredQueue.write);
         void persistLastPlaybackCache?.(restoredSong, restoredQueue.save);
     }
 

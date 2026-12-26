@@ -87,11 +87,14 @@ import { errorMessage } from '../../../../utils/errorText';
 import { hifiTransport, isHifiRoute } from '../../../../services/hifi/hifiPlayback';
 import {
     isLyrionPlaybackActive,
+    isLyrionQueueWriteBlocked,
     lyrionClearQueue,
     lyrionNext,
     lyrionPlaySong,
     lyrionPrevious,
+    lyrionRefreshPlayback,
     lyrionToggleShuffle,
+    reportLyrionQueueWriteUnsupported,
 } from '../../../../services/lyrionPlaybackBridge';
 
 // src/components/app/playback/start/usePlaybackQueueController.ts
@@ -352,6 +355,11 @@ export function usePlaybackQueueController({
         const addBehavior = useAudioSettingsStore.getState().queueAddBehavior;
         const context = live.activePlaybackContext;
         if (songs.length === 0) {
+            return { changed: false, deduplicated: false, affectedCount: 0, baseQueue: [], affectedSongs: [], addBehavior };
+        }
+
+        if (context === 'main' && isLyrionQueueWriteBlocked()) {
+            reportLyrionQueueWriteUnsupported();
             return { changed: false, deduplicated: false, affectedCount: 0, baseQueue: [], affectedSongs: [], addBehavior };
         }
 
@@ -1817,6 +1825,10 @@ export function usePlaybackQueueController({
                 throw new Error('Queue editing is not supported in the current playback context.');
             }
 
+            if (isLyrionQueueWriteBlocked() && request.action !== 'select') {
+                throw new Error('Queue editing is not available with Lyrion yet.');
+            }
+
             const baseQueue = playQueue.length > 0 ? [...playQueue] : (currentSong ? [currentSong] : []);
             let nextQueue = baseQueue;
 
@@ -1983,6 +1995,10 @@ export function usePlaybackQueueController({
         isFmMode,
         isStageActive: isNowPlayingStageActive,
         reshuffle: (nextQueue, playing) => {
+            if (isLyrionQueueWriteBlocked()) {
+                void lyrionRefreshPlayback().catch(() => {});
+                return;
+            }
             setPlayQueue(nextQueue);
             // 记进上次播放：重启后恢复的是这一轮的顺序，否则恢复出旧顺序，这一轮就再也认不出来。
             void persistLastPlaybackCache(playing, nextQueue);

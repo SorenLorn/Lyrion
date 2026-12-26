@@ -2,6 +2,7 @@ import { omni } from '../../../../services/onlineMusic/omni';
 import { wholeQueueWritesSoFar } from '../../../../services/wholeQueueWrites';
 import { getPersonalFmSelection, getStationRequestOptions } from '../../../../stores/usePersonalFmModeStore';
 import { setPlayQueue, usePlaybackStore } from '../../../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../../../services/lyrionPlaybackBridge';
 import type { SongResult } from '../../../../types';
 import { getOnlineProviderIdForSong, getPlaybackSongKey, isSamePlaybackSong } from '../../../../utils/appPlaybackGuards';
 import { freshFmSongs } from '../../../../utils/fmQueue';
@@ -59,7 +60,7 @@ export const topUpPersonalFm = async (fromSong: SongResult): Promise<number> => 
 
     // 接在队列现在的样子后面（等的时候可能已经有人续过一批了，freshFmSongs 去掉重复的）。
     const fresh = freshFmSongs(live.playQueue, batch);
-    if (fresh.length > 0) setPlayQueue([...live.playQueue, ...fresh]);
+    if (fresh.length > 0 && !isLyrionQueueWriteBlocked()) setPlayQueue([...live.playQueue, ...fresh]);
     console.info('[FmLookahead] topped up', { songKey, fetched: batch.length, appended: fresh.length });
     return fresh.length;
 };

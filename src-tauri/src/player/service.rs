@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, SendTimeoutError, Sender};
 use lyrion_audio::{
-    AudioCommand, AudioEngine, AudioEngineHandle, AudioError, AudioEvent, AudioEventKind,
-    AudioSource, EngineOptions,
+    AudioCommand, AudioDiagnostics, AudioEngine, AudioEngineHandle, AudioError, AudioEvent,
+    AudioEventKind, AudioSource, EngineOptions,
 };
 use lyrion_core::{
     ApiError, ApiErrorCode, ApiResult, PlaybackStateSnapshot, PlaybackStatus, PlayerStateView,
@@ -160,6 +160,7 @@ impl RecentCommandErrorSet {
 pub enum PlayerCommand {
     GetState(Sender<ApiResult<PlayerStateView>>),
     GetQueue(Sender<ApiResult<QueueSnapshot>>),
+    GetDiagnostics(Sender<ApiResult<AudioDiagnostics>>),
     Load {
         track_id: String,
         start_ms: u64,
@@ -291,6 +292,13 @@ impl PlayerServiceHandle {
     pub fn get_queue(&self) -> ApiResult<QueueSnapshot> {
         let (tx, rx) = bounded(1);
         self.dispatch(PlayerCommand::GetQueue(tx))?;
+        Self::await_reply(&rx)
+    }
+
+    /// Read-only engine diagnostics (underrun/stream-error counters).
+    pub fn diagnostics(&self) -> ApiResult<AudioDiagnostics> {
+        let (tx, rx) = bounded(1);
+        self.dispatch(PlayerCommand::GetDiagnostics(tx))?;
         Self::await_reply(&rx)
     }
 
@@ -473,6 +481,8 @@ pub(crate) trait EngineControl: Send + Sync {
         device_id: Option<String>,
         request_id: Option<u64>,
     ) -> Result<(), AudioError>;
+    /// Read-only engine diagnostics (underrun/stream-error counters etc.).
+    fn diagnostics(&self) -> AudioDiagnostics;
 }
 
 impl EngineControl for AudioEngineHandle {
@@ -530,6 +540,10 @@ impl EngineControl for AudioEngineHandle {
         request_id: Option<u64>,
     ) -> Result<(), AudioError> {
         self.send_command(AudioCommand::SetOutputDevice { device_id }, request_id)
+    }
+
+    fn diagnostics(&self) -> AudioDiagnostics {
+        AudioEngineHandle::diagnostics(self)
     }
 }
 
@@ -1089,6 +1103,9 @@ impl PlayerLoopState {
             PlayerCommand::GetQueue(reply) => {
                 let _ = reply.send(Ok(self.queue.snapshot()));
             }
+            PlayerCommand::GetDiagnostics(reply) => {
+                let _ = reply.send(Ok(self.engine.diagnostics()));
+            }
             PlayerCommand::Load {
                 track_id,
                 start_ms,
@@ -1170,15 +1187,17 @@ impl PlayerLoopState {
                     .map_err(|e| e.to_api_error());
                 let result = match applied {
                     Err(error) => Err(error),
-                    Ok(()) => match self.persist_audio_settings(Some(f64::from(volume)), None) {
-                        Ok(()) => Ok(()),
-                        Err(error) => {
-                            // Keep Rust engine state equal to the persisted
-                            // setting on persistence failure.
-                            let _ = self.engine.set_volume(previous, Some(request_id));
-                            Err(error)
+                    Ok(()) => {
+                        match self.persist_audio_settings(Some(f64::from(volume)), None, None) {
+                            Ok(()) => Ok(()),
+                            Err(error) => {
+                                // Keep Rust engine state equal to the persisted
+                                // setting on persistence failure.
+                                let _ = self.engine.set_volume(previous, Some(request_id));
+                                Err(error)
+                            }
                         }
-                    },
+                    }
                 };
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
@@ -1193,7 +1212,7 @@ impl PlayerLoopState {
                     .map_err(|e| e.to_api_error());
                 let result = match applied {
                     Err(error) => Err(error),
-                    Ok(()) => match self.persist_audio_settings(None, Some(muted)) {
+                    Ok(()) => match self.persist_audio_settings(None, Some(muted), None) {
                         Ok(()) => Ok(()),
                         Err(error) => {
                             let _ = self.engine.set_muted(previous, Some(request_id));
@@ -1207,10 +1226,23 @@ impl PlayerLoopState {
             PlayerCommand::SetOutputDevice { device_id, reply } => {
                 let request_id = self.next_request_id();
                 self.drain_engine_events();
-                let result = self
+                let previous = self.engine.snapshot().output_device.and_then(|d| d.id);
+                let applied = self
                     .engine
-                    .set_output_device(device_id, Some(request_id))
+                    .set_output_device(device_id.clone(), Some(request_id))
                     .map_err(|e| e.to_api_error());
+                let result = match applied {
+                    Err(error) => Err(error),
+                    Ok(()) => match self.persist_audio_settings(None, None, Some(device_id)) {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            // Keep the engine device equal to the persisted
+                            // setting on persistence failure.
+                            let _ = self.engine.set_output_device(previous, Some(request_id));
+                            Err(error)
+                        }
+                    },
+                };
                 let snap = self.complete_engine_command(request_id, result);
                 let _ = reply.send(snap);
             }
@@ -1414,13 +1446,21 @@ impl PlayerLoopState {
         })
     }
 
-    fn persist_audio_settings(&self, volume: Option<f64>, muted: Option<bool>) -> ApiResult<()> {
+    fn persist_audio_settings(
+        &self,
+        volume: Option<f64>,
+        muted: Option<bool>,
+        output_device: Option<Option<String>>,
+    ) -> ApiResult<()> {
         let mut settings = self.db.load_settings()?;
         if let Some(value) = volume {
             settings.audio.volume = value;
         }
         if let Some(value) = muted {
             settings.audio.muted = value;
+        }
+        if let Some(device_id) = output_device {
+            settings.audio.output_device_id = device_id;
         }
         self.db.save_settings(&settings, now_ms())
     }
@@ -1751,6 +1791,10 @@ mod tests {
                 });
             });
             Ok(())
+        }
+
+        fn diagnostics(&self) -> AudioDiagnostics {
+            AudioDiagnostics::default()
         }
     }
 
@@ -2245,6 +2289,44 @@ mod tests {
         assert_eq!(err.code, ApiErrorCode::DbError);
         let after = handle.get_state().unwrap().playback.volume;
         assert!((after - initial).abs() < 1e-6, "engine volume reverted");
+
+        service.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn output_device_persistence_failure_reverts_engine_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "lyrion-player-ro-device-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("lyrion.db");
+        {
+            let db = Db::open_write(&db_path, None).unwrap();
+            db.load_settings().unwrap();
+        }
+        let readonly = Db::open_read_only(&db_path).unwrap();
+        let (service, handle, _engine, _sink) = start_rig_with_db(Arc::new(readonly), None);
+
+        let initial_device = handle
+            .get_state()
+            .unwrap()
+            .playback
+            .output_device
+            .and_then(|d| d.id);
+        let err = handle
+            .set_output_device(Some("device-1".to_string()))
+            .unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::DbError);
+        let after_device = handle
+            .get_state()
+            .unwrap()
+            .playback
+            .output_device
+            .and_then(|d| d.id);
+        assert_eq!(after_device, initial_device, "engine device reverted");
 
         service.shutdown();
         let _ = std::fs::remove_dir_all(dir);

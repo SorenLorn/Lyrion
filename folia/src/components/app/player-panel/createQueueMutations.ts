@@ -10,14 +10,16 @@ import { refreshPrefetchAfterQueueEdit } from '../../../services/prefetchService
 import type { AudioQualityPreference, MediaId } from '../../../types/onlineMusic';
 import {
     isLyrionPlaybackActive,
+    isLyrionQueueWriteBlocked,
     lyrionMoveQueueItem,
     lyrionRefreshPlayback,
     lyrionRemoveQueueItem,
     lyrionResolveQueueEditTarget,
+    reportLyrionQueueWriteUnsupported,
 } from '../../../services/lyrionPlaybackBridge';
 import type { QueueBatchAction } from '../../command-palette/queueQuery';
 import { setStatusMessage as setStatusMsg } from '../../../stores/useStatusMessageStore';
-import { setPlayQueue } from '../../../stores/usePlaybackStore';
+import { setPlayQueue, usePlaybackStore } from '../../../stores/usePlaybackStore';
 
 // src/components/app/player-panel/createQueueMutations.ts
 
@@ -44,6 +46,10 @@ export const createQueueMutations = ({
 }: CreateQueueMutationsParams) => {
     const addNavidromeSongsToQueue = (songs: NavidromeSong[]) => {
         if (songs.length === 0) {
+            return;
+        }
+        if (isLyrionQueueWriteBlocked()) {
+            reportLyrionQueueWriteUnsupported();
             return;
         }
 
@@ -132,24 +138,41 @@ export const createQueueMutations = ({
 
     const moveQueueSongToNext = (index: number) => {
         if (isLyrionPlaybackActive()) {
-            const currentIndex = queueIndexOf(playQueue, currentSong);
-            const targetIndex = currentIndex + 1;
-            if (
-                !Number.isInteger(index) ||
-                index < 0 ||
-                index >= playQueue.length ||
-                index === currentIndex ||
-                index === targetIndex
-            ) {
+            if (!Number.isInteger(index) || index < 0 || index >= playQueue.length) {
                 return;
             }
-            const to = index < targetIndex ? targetIndex - 1 : targetIndex;
-            if (to < 0 || to >= playQueue.length || to === index) return;
-            const target = lyrionResolveQueueEditTarget(playQueue, index);
-            if (!target) {
+            // Lyrion queues may hold duplicate track ids, so the current entry and the
+            // clicked row are resolved only from the authoritative QueueItemIds, never
+            // from track keys or first-match lookups.
+            const { queueCurrentItem, queueIdentityStatus } = usePlaybackStore.getState();
+            const currentIndex = queueCurrentItem?.index;
+            const currentItemId = queueCurrentItem?.itemId;
+            if (
+                queueIdentityStatus !== 'lyrion-valid' ||
+                typeof currentIndex !== 'number' ||
+                !Number.isInteger(currentIndex) ||
+                typeof currentItemId !== 'string' ||
+                currentItemId.length === 0
+            ) {
                 showQueueChangedAndRefresh();
                 return;
             }
+            const currentTarget = lyrionResolveQueueEditTarget(playQueue, currentIndex);
+            if (!currentTarget || currentTarget.queueItemId !== currentItemId) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            const target = lyrionResolveQueueEditTarget(playQueue, index);
+            if (!target || target.expectedRevision !== currentTarget.expectedRevision) {
+                showQueueChangedAndRefresh();
+                return;
+            }
+            // The clicked row is the current entry itself: nothing to move.
+            if (target.queueItemId === currentTarget.queueItemId) return;
+            const targetIndex = currentIndex + 1;
+            if (index === currentIndex || index === targetIndex) return;
+            const to = index < targetIndex ? targetIndex - 1 : targetIndex;
+            if (to < 0 || to >= playQueue.length || to === index) return;
             void lyrionMoveQueueItem(target.queueItemId, to, target.expectedRevision).catch(() => {});
             return;
         }

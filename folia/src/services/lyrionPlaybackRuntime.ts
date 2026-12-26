@@ -15,7 +15,7 @@ import i18n from '../i18n/config';
 import { makeSongCurrent } from '../components/app/playback/currentSong';
 import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
 import { PlayerState, type LocalSong, type SongResult } from '../types';
-import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { usePlaybackStore, type QueueCurrentItemIdentity, type QueueIdentityStatus } from '../stores/usePlaybackStore';
 import { getPlaybackSongKey } from '../utils/appPlaybackGuards';
 import { getLocalSongId } from './playbackAdapters';
 import { sayStatusResult } from '../stores/useStatusMessageStore';
@@ -100,6 +100,34 @@ function showUnsupported(message: string): void {
     text: message,
     channel: 'playback-load',
   });
+}
+
+function resolveQueueIdentity(snapshot: PlayerAdapterSnapshot): {
+  status: Exclude<QueueIdentityStatus, 'web'>;
+  current: QueueCurrentItemIdentity;
+} {
+  const { currentIndex, itemIds, items } = snapshot.queue;
+  // Not yet synchronized, or a queue snapshot whose item ids do not line up with its items:
+  // fail closed rather than guess which row is current.
+  if (
+    snapshot.connection !== 'ready' ||
+    snapshot.syncPending ||
+    itemIds.length !== items.length ||
+    itemIds.some((itemId) => typeof itemId !== 'string' || itemId.length === 0)
+  ) {
+    return { status: 'lyrion-invalid', current: { index: null, itemId: null } };
+  }
+  if (currentIndex === null) {
+    return { status: 'lyrion-none', current: { index: null, itemId: null } };
+  }
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= items.length) {
+    return { status: 'lyrion-invalid', current: { index: null, itemId: null } };
+  }
+  const itemId = itemIds[currentIndex];
+  if (typeof itemId !== 'string' || itemId.length === 0) {
+    return { status: 'lyrion-invalid', current: { index: null, itemId: null } };
+  }
+  return { status: 'lyrion-valid', current: { index: currentIndex, itemId } };
 }
 
 /**
@@ -190,6 +218,18 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
     if (store.playbackRoute !== 'web') partial.playbackRoute = 'web';
     if (store.transitionDisplay !== null) partial.transitionDisplay = null;
     if (!sameSongSequence(store.playQueue, queueSongs)) partial.playQueue = queueSongs;
+    const currentQueueItem = resolveQueueIdentity(snapshot);
+    const previousQueueItem = store.queueCurrentItem;
+    if (
+      !previousQueueItem ||
+      previousQueueItem.index !== currentQueueItem.current.index ||
+      previousQueueItem.itemId !== currentQueueItem.current.itemId
+    ) {
+      partial.queueCurrentItem = currentQueueItem.current;
+    }
+    if (store.queueIdentityStatus !== currentQueueItem.status) {
+      partial.queueIdentityStatus = currentQueueItem.status;
+    }
     if (trackChanged) {
       partial.lyrics = null;
       partial.cachedCoverUrl = null;
@@ -197,14 +237,15 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
       partial.handoffLineIndex = -1;
       if (store.lyricTimelineOffsetMs !== 0) partial.lyricTimelineOffsetMs = 0;
     }
-    if (Object.keys(partial).length > 0) {
-      usePlaybackStore.setState(partial);
-    }
-    const liveQueue = usePlaybackStore.getState().playQueue;
-    rememberLyrionQueueEditMeta(liveQueue, {
+    // Associate the row ids before any subscriber can render the new queue.
+    const nextQueue = partial.playQueue ?? store.playQueue;
+    rememberLyrionQueueEditMeta(nextQueue, {
       revision: snapshot.queue.revision,
       itemIds: snapshot.queue.itemIds,
     });
+    if (Object.keys(partial).length > 0) {
+      usePlaybackStore.setState(partial);
+    }
 
     const audioState = useAudioSettingsStore.getState();
     const audioPartial: Partial<ReturnType<typeof useAudioSettingsStore.getState>> = {};
@@ -397,5 +438,9 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
     disposed = true;
     unsubscribe();
     unregister();
+    const state = usePlaybackStore.getState();
+    if (state.queueCurrentItem !== null || state.queueIdentityStatus !== 'web') {
+      usePlaybackStore.setState({ queueCurrentItem: null, queueIdentityStatus: 'web' });
+    }
   };
 }

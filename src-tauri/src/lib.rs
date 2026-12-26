@@ -467,6 +467,11 @@ async fn diagnostics_get(
             .collect();
 
         let settings = db.load_settings()?;
+        // Read the engine's real underrun counter (was previously hardcoded 0).
+        let underrun_count = player
+            .as_ref()
+            .and_then(|handle| handle.diagnostics().ok())
+            .map(|d| d.underrun_frames);
         // One player state read derives both the audio status and the device
         // name, avoiding two blocking player calls.
         let (audio_status, device_name) =
@@ -483,7 +488,7 @@ async fn diagnostics_get(
                 status: audio_status,
                 device_id: settings.audio.output_device_id,
                 device_name,
-                underrun_count: 0,
+                underrun_count: underrun_count.unwrap_or(0),
             },
             scan: DiagnosticsScan {
                 active,

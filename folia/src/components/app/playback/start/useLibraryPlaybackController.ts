@@ -91,6 +91,7 @@ import { resolveLocalSongLyrics } from '../../../../utils/lyrics/localSongLyrics
 import { detectLyricFileIssues } from '../../../../utils/lyrics/lyricFileIssues';
 import { createLikePresses } from '../../../../utils/likePresses';
 import { getLyrionLibrarySnapshot, isLyrionLibraryActive, loadLyrionLibrarySongs } from '../../../../services/lyrionLibraryBridge';
+import { isLyrionQueueWriteBlocked, lyrionPlaySong, reportLyrionQueueWriteUnsupported } from '../../../../services/lyrionPlaybackBridge';
 
 // src/components/app/playback/start/useLibraryPlaybackController.ts
 
@@ -497,7 +498,9 @@ export function useLibraryPlaybackController({
         } else {
             setCurrentSong(previous => previous ? rebuild(previous) : null);
         }
-        setPlayQueue(previous => previous.map(rebuild).filter((song): song is SongResult => Boolean(song)));
+        if (!isLyrionQueueWriteBlocked()) {
+            setPlayQueue(previous => previous.map(rebuild).filter((song): song is SongResult => Boolean(song)));
+        }
 
         if (!isLocalPlaybackSong(playingBefore) || !rebuiltPlaying) return;
         const record = songs.find(song => song.id === playingBefore.localRef.songId);
@@ -783,6 +786,11 @@ export function useLibraryPlaybackController({
             return;
         }
 
+        if (isLyrionQueueWriteBlocked()) {
+            reportLyrionQueueWriteUnsupported();
+            return;
+        }
+
         setPlayQueue(nextQueue);
         void persistLastPlaybackCache(live.currentSong, nextQueue);
         setStatusMsg({
@@ -841,6 +849,27 @@ export function useLibraryPlaybackController({
         const queueRewritten = queueRewrittenFor(options);
         const start = playStartOf(options);
         interruptStagePlaybackForMainTransition();
+
+        if (isLyrionQueueWriteBlocked()) {
+            const lyrionSong = {
+                ...localSong,
+                isLocal: true,
+                localRef: { songId: localSong.id },
+                sourceRef: { kind: 'local' as const, mediaId: localSong.id },
+            } as unknown as SongResult;
+            try {
+                await lyrionPlaySong(lyrionSong, [], {
+                    autoplay: start.autoplay,
+                    startAtSec: start.startAtSec,
+                });
+            } catch {
+                // The Lyrion runtime already surfaced the command error.
+            }
+            if (options.shouldNavigateToPlayer ?? true) {
+                navigateToPlaybackView();
+            }
+            return;
+        }
 
         // Asked before the file is read: on the HiFi route mpv reads the file itself, and no blob URL is made.
         const onHifi = hifiRouteFor('local', `local:${localSong.id}`) === 'hifi';
@@ -1197,7 +1226,7 @@ export function useLibraryPlaybackController({
                     ? buildNavidromeQueue(queue, unifiedSong)
                     : [unifiedSong], unifiedSong, providerDropsAtStart);
             const finalQueue = landed.queue;
-            if (landed.write) setPlayQueue(landed.write);
+            if (landed.write && !isLyrionQueueWriteBlocked()) setPlayQueue(landed.write);
             void persistLastPlaybackCache(unifiedSong, finalQueue);
             // As in onPlayLocalSong.
             if (finalQueue.length > 0) {

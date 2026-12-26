@@ -31,6 +31,8 @@ import { countRender } from '../dev/renderCount';
 import { useAppViewStore } from '../stores/useAppViewStore';
 import { openScratchpadQueueCanvas } from '../stores/useScratchpadStore';
 import { getEditableLocalSongId, openLocalSongEditor } from './app/local-song-edit/localSongEdit';
+import type { QueueCurrentItemIdentity, QueueIdentityStatus } from '../stores/usePlaybackStore';
+import type { QueueItemId } from '../../../src/lib/types';
 
 // src/components/UnifiedPanel.tsx
 // The playing page's panel: which tabs there are for the playing song, and what each one is given.
@@ -108,6 +110,9 @@ type UnifiedPanelPlaybackProps = {
 
 type UnifiedPanelQueueProps = {
     playQueue: SongResult[];
+    currentQueueItem?: QueueCurrentItemIdentity | null;
+    queueIdentityStatus: QueueIdentityStatus;
+    queueItemIds: readonly QueueItemId[] | null;
     onPlaySong: (song: SongResult, queue: SongResult[]) => void;
     queueScrollRef: React.RefObject<HTMLDivElement | null>;
     onShuffle: () => void;
@@ -218,7 +223,7 @@ const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
         transparentPlayerBackground,
         onToggleTransparentPlayerBackground,
     } = playback;
-    const { playQueue, onPlaySong, queueScrollRef, onShuffle, onRemoveSong, onMoveSongToEnd, onMoveSongToNext } = queue;
+    const { playQueue, currentQueueItem, queueIdentityStatus, queueItemIds, onPlaySong, queueScrollRef, onShuffle, onRemoveSong, onMoveSongToEnd, onMoveSongToNext } = queue;
     const {
         onSaveCurrentQueueAsPlaylist,
         onOpenCurrentLocalAlbum,
@@ -428,6 +433,9 @@ const UnifiedPanel: React.FC<UnifiedPanelProps> = ({
                 ) : (
                     <QueueTab
                         playQueue={playQueue}
+                        currentQueueItem={currentQueueItem}
+                        queueIdentityStatus={queueIdentityStatus}
+                        queueItemIds={queueItemIds}
                         currentSong={currentSong}
                         onPlaySong={onPlaySong}
                         queueScrollRef={queueScrollRef}

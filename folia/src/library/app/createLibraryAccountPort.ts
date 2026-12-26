@@ -3,6 +3,7 @@ import { PlayerState, type LyricData, type SongResult } from '../../types';
 import type { OnlineProviderId } from '../../types/onlineMusic';
 import type { LibraryProviderSwitchCleanupPort } from '../core/account/account.contract';
 import { usePlaybackStore } from '../../stores/usePlaybackStore';
+import { isLyrionQueueWriteBlocked } from '../../services/lyrionPlaybackBridge';
 import { useCollectionNavigationStore } from '../../stores/useCollectionNavigationStore';
 import { useOnlineProviderAccountStore } from '../../stores/useOnlineProviderAccountStore';
 import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
@@ -98,7 +99,7 @@ export const dropProviderSongs = (host: LibraryAccountSwitchHost, providerId: On
     // A play of this platform still on its way would show its song and write its queue back.
     dropPlaysOfProvider(providerId);
     if (stopped) stopCurrentSong(host, stopped);
-    if (removed > 0) playback.setPlayQueue(remaining);
+    if (removed > 0 && !isLyrionQueueWriteBlocked()) playback.setPlayQueue(remaining);
     // Counted also when FM shows off: a play of another platform on its way may have turned it off for now,
     // and would put it back on when it fails, asking the signed-out platform for its radio.
     if (providerId === useOnlineProviderAccountStore.getState().activeProviderId) {

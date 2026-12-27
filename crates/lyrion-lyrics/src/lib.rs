@@ -11,8 +11,11 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// A single timed lyric line.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LyricLine {
     /// Start time of the line in milliseconds. `-1` means the line has no
     /// timing (plain lyrics).
@@ -21,7 +24,8 @@ pub struct LyricLine {
 }
 
 /// Lyric metadata carried by the LRC header tags.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LyricMeta {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -32,7 +36,8 @@ pub struct LyricMeta {
 }
 
 /// A parsed lyric timeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LyricTimeline {
     pub meta: LyricMeta,
     pub lines: Vec<LyricLine>,

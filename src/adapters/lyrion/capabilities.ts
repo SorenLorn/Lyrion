@@ -38,7 +38,7 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
       "player:track-ended",
     ],
     foliaArea: "Queue / UnifiedPanel",
-    notes: "F3: queue snapshot is projected from the Rust queue; next/previous/repeat/shuffle/whole-queue replacement dispatch existing commands. Add/remove/move/clear editing remains F5 (see library.queue_edit).",
+    notes: "F3: queue snapshot is projected from the Rust queue; next/previous/repeat/shuffle/whole-queue replacement dispatch existing commands. Per-item remove/move editing is available via library.queue_edit (F5-1).",
   },
   {
     id: "player.volume_device",
@@ -114,17 +114,29 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
   },
   {
     id: "library.scan",
-    status: "unsupported",
-    lyrionInterfaces: ["library_list_roots"],
+    status: "supported",
+    lyrionInterfaces: [
+      "library_list_roots",
+      "library_add_root",
+      "library_remove_root",
+      "scan_start",
+      "scan_cancel",
+      "scan_get",
+      "scan_latest",
+    ],
     foliaArea: "Local folder import / scan management",
-    notes: "No add/remove root or start/cancel scan IPC commands yet. F4-A blocks Folia's browser folder import in Tauri mode instead of writing Dexie.",
+    notes: "Scan management is implemented in Rust: add/remove root and start/cancel/get/latest scan IPC commands, with ScanManager and interrupted-scan recovery. F4-A blocks Folia's browser folder import in Tauri mode instead of writing Dexie.",
   },
   {
     id: "library.queue_edit",
-    status: "unsupported",
-    lyrionInterfaces: ["player_set_queue"],
+    status: "supported",
+    lyrionInterfaces: [
+      "player_set_queue",
+      "player_remove_queue_item",
+      "player_move_queue_item",
+    ],
     foliaArea: "Queue editing / reorder",
-    notes: "No queue add/remove/move/clear command; whole-queue replacement only.",
+    notes: "F5-1: queue item remove/move IPC commands are implemented and registered; whole-queue replacement plus per-item edits are both available.",
   },
   {
     id: "library.playlist_write",
@@ -135,10 +147,10 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
   },
   {
     id: "lyrics.read",
-    status: "unsupported",
-    lyrionInterfaces: [],
+    status: "supported",
+    lyrionInterfaces: ["lyrics_parse"],
     foliaArea: "Lyrics rendering / lyric match",
-    notes: "lyrion-lyrics is a skeleton; no library_get_lyrics command.",
+    notes: "lyrion-lyrics core parses LRC/plain into a timeline; the lyrics_parse IPC command and the lyrics adapter expose it to the frontend (F-01 wired).",
   },
   {
     id: "cover.read",
@@ -173,7 +185,7 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
     status: "unsupported",
     lyrionInterfaces: ["providers_list"],
     foliaArea: "Online music / Navidrome / online lyrics / AI",
-    notes: "Lyrion currently implements the local provider only.",
+    notes: "Lyrion currently implements the local provider only; Navidrome and online providers are deferred by product scope (see docs/FINAL_PRODUCT_COMPLETENESS_DECISIONS.md).",
   },
 ];
 

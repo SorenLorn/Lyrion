@@ -44,15 +44,13 @@ describe("Lyrion IPC client", () => {
     expect(lyrionAdapterBoundary.getCapability("player.volume_device")?.status).toBe("supported");
     expect(lyrionAdapterBoundary.getCapability("player.errors")?.status).toBe("supported");
     expect(lyrionAdapterBoundary.getCapability("settings.write")?.status).toBe("unsupported");
-    expect(lyrionAdapterBoundary.getCapability("library.queue_edit")?.status).toBe("unsupported");
+    expect(lyrionAdapterBoundary.getCapability("library.queue_edit")?.status).toBe("supported");
     expect(() => lyrionAdapterBoundary.assertConnected("player.state")).not.toThrow();
     expect(() => lyrionAdapterBoundary.assertConnected("player.transport")).not.toThrow();
     expect(() => lyrionAdapterBoundary.assertConnected("settings.write")).toThrow(
       /does not support capability/,
     );
-    expect(() => lyrionAdapterBoundary.assertConnected("library.queue_edit")).toThrow(
-      /does not support capability/,
-    );
+    expect(() => lyrionAdapterBoundary.assertConnected("library.queue_edit")).not.toThrow();
   });
 });
 

@@ -3,6 +3,7 @@ import type { FoliaPlaylist, FoliaPlaylistEntry, FoliaPlaylistSummary } from '..
 import type { LocalSong } from '../../types';
 import { getFoliaEntryLocalSongId } from '../../utils/foliaPlaylistEntries';
 import { appDatabase } from '../appDatabase';
+import { isLyrionLibraryActive } from '../lyrionLibraryBridge';
 import { announceFoliaPlaylistsChange, listenFoliaPlaylistsBroadcast } from './foliaPlaylistBroadcast';
 import {
     FOLIA_PLAYLISTS_STATE_KEY,
@@ -209,6 +210,9 @@ const putImportedMark = async (importedFrom: FoliaPlaylistsStateRow['importedFro
 };
 
 const importLegacyStructure = async (): Promise<void> => {
+    // F-03: in Tauri/Lyrion mode there is no legacy Dexie local_music/api_cache
+    // data to migrate; skip the legacy migration entirely.
+    if (isLyrionLibraryActive()) return;
     const cache = appDatabase.api_cache;
     const metaRow = await cache.get(FOLIA_PLAYLISTS_META_KEY);
     const oldMeta = parseFoliaPlaylistsMeta(metaRow?.data);
@@ -563,6 +567,9 @@ export const readLocalSongIdsLeavingPlaylists = async (removedSongIds: readonly 
     const found = await db.entries.where('localSongId').anyOf([...removedSongIds]).primaryKeys();
     const referenced = new Set(found.flatMap(([, key]) => getFoliaEntryLocalSongId({ key }) ?? []));
     if (referenced.size === 0) return referenced;
+    // F-03: in Tauri/Lyrion mode Dexie's local_music is not the library authority;
+    // do not filter by a stale Dexie canonical index.
+    if (isLyrionLibraryActive()) return referenced;
     const { canonicalIdOf } = buildLocalCanonicalResolver(await appDatabase.local_music.toArray(), removedSongIds);
     return new Set([...referenced].filter(songId => canonicalIdOf(songId) === null));
 };

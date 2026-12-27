@@ -21,6 +21,8 @@ import type {
   HistoryEntry,
   Id,
   LibraryRoot,
+  LyricsFormat,
+  LyricsTimeline,
   Page,
   PageQuery,
   PlaybackStateSnapshot,
@@ -114,6 +116,7 @@ export interface IpcBridge {
     limit?: number,
   ): Promise<Page<PlaylistTrackItem>>;
   libraryGetHistory(query?: PageQuery): Promise<Page<HistoryEntry>>;
+  lyricsParse(content: string, format: LyricsFormat): Promise<LyricsTimeline>;
   providersList(): Promise<ProviderInfo[]>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
@@ -201,6 +204,8 @@ function realBridge(): IpcBridge {
       }),
     libraryGetHistory: (query) =>
       invoke<Page<HistoryEntry>>("library_get_history", { query: query ?? null }),
+    lyricsParse: (content, format) =>
+      invoke<LyricsTimeline>("lyrics_parse", { content, format }),
     providersList: () => invoke<ProviderInfo[]>("providers_list"),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
     playerGetQueue: () => invoke<QueueSnapshot>("player_get_queue"),
@@ -368,6 +373,7 @@ export const ipc: IpcBridge = {
   libraryGetPlaylistTracks: (playlistId, offset, limit) =>
     currentBridge().libraryGetPlaylistTracks(playlistId, offset, limit),
   libraryGetHistory: (query) => currentBridge().libraryGetHistory(query),
+  lyricsParse: (content, format) => currentBridge().lyricsParse(content, format),
   providersList: () => currentBridge().providersList(),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),

@@ -21,6 +21,7 @@ import {
 } from '../../utils/foliaPlaylistTransfer';
 import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
 import { appDatabase } from '../appDatabase';
+import { isLyrionLibraryActive } from '../lyrionLibraryBridge';
 import type { FoliaPlaylistRow } from './foliaPlaylistDatabase';
 import { buildLocalEntrySong, createFoliaPlaylistId } from './foliaPlaylistRows';
 import {
@@ -440,6 +441,11 @@ export const addLocalSongsToFoliaPlaylist = (playlistId: string, songs: readonly
 
 // 重复导入组里 canonical 的那条（歌单里留的是它）。
 const canonicalLocalSongOf = async (song: LocalSong): Promise<LocalSong> => {
+    // F-03: in Tauri/Lyrion mode the local library is owned by Rust/SQLite and
+    // Dexie's local_music is not written; reading it here would resolve against
+    // stale data. The song already carries its authoritative identity, so skip
+    // the Dexie canonical lookup.
+    if (isLyrionLibraryActive()) return song;
     const localSongs = await appDatabase.local_music.toArray();
     const canonicalSongId = resolveCanonicalLocalSongId(song.id, localSongs);
     return localSongs.find(candidate => candidate.id === canonicalSongId) ?? song;
@@ -464,6 +470,10 @@ export const setLocalSongFavorite = async (song: LocalSong, shouldFavorite: bool
 const prepareSongsForFoliaPlaylist = async (songs: readonly SongResult[]): Promise<{ prepared: SongResult[]; missing: number }> => {
     const localIdOf = (song: SongResult) => (song as SongResult & { localRef?: { songId?: string } }).localRef?.songId;
     if (!songs.some(localIdOf)) return { prepared: [...songs], missing: 0 };
+    // F-03: in Tauri/Lyrion mode Dexie's local_music is not the library authority;
+    // keep the Lyrion-provided songs as-is instead of resolving against stale
+    // Dexie records.
+    if (isLyrionLibraryActive()) return { prepared: [...songs], missing: 0 };
     const localSongs = await appDatabase.local_music.toArray();
     const byId = new Map(localSongs.map(song => [song.id, song]));
     const prepared: SongResult[] = [];

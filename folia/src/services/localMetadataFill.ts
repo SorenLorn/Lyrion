@@ -12,6 +12,7 @@ import {
     type LocalLibrarySettingsState,
 } from '../stores/useLocalLibrarySettingsStore';
 import { appDatabase } from './appDatabase';
+import { isLyrionLibraryActive } from './lyrionLibraryBridge';
 import { participants } from './onlineMusic/crossSource';
 import { removeCachedCover } from './coverCache';
 import {
@@ -326,6 +327,10 @@ export const canFillMissingLocalMetadata = (): boolean => (
  * search stopped after misses in a row be searched again when it plays (localLyricSearchStop.ts).
  */
 export const fillAllMissingLocalMetadata = (): Promise<number> => {
+    // F-03: in Tauri/Lyrion mode the local library is owned by Rust/SQLite; the
+    // online metadata fill (Dexie-backed, network-driven) is a web-mode feature
+    // and must not run against the Lyrion library.
+    if (isLyrionLibraryActive()) return Promise.resolve(0);
     queue.lift();
     void forgetLocalSongLyricSearchMisses('all').catch((error: unknown) => {
         console.warn('[LocalMetadataFill] Letting stopped lyric searches go again failed:', error);

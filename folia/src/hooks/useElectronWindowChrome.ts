@@ -3,6 +3,7 @@ import { useAppChromeStore } from '../stores/useAppChromeStore';
 import { usePlayerChromeSettingsStore } from '../stores/usePlayerChromeSettingsStore';
 import { isWithinClickThroughUnlockHotspot } from '../utils/clickThroughUnlockHotspot';
 import { useClickThroughPointerLock } from './useClickThroughPointerLock';
+import { isTauriRuntime } from '../../../src/adapters/lyrion/runtime';
 
 // src/hooks/useElectronWindowChrome.ts
 //
@@ -18,7 +19,7 @@ import { useClickThroughPointerLock } from './useClickThroughPointerLock';
 export const useElectronWindowChrome = () => {
     const titlebarSide = usePlayerChromeSettingsStore(state => state.titlebarSide);
     const lastPointer = useRef<{ screenX: number; clientX: number } | undefined>(undefined);
-    const isElectronWindow = Boolean((window as typeof window & { electron?: unknown; }).electron);
+    const isElectronWindow = Boolean((window as typeof window & { electron?: unknown; }).electron) && !isTauriRuntime();
     const transparentPlayerBackground = usePlayerChromeSettingsStore(state => state.transparentPlayerBackground);
     const enablePlayerPageNativeBlur = usePlayerChromeSettingsStore(state => state.enablePlayerPageNativeBlur);
     const isPlayerPageTransparent = transparentPlayerBackground || enablePlayerPageNativeBlur;

@@ -431,6 +431,19 @@ async fn library_get_history(
 }
 
 #[tauri::command]
+async fn lyrics_parse(content: String, format: String) -> ApiResult<lyrion_lyrics::LyricTimeline> {
+    run_blocking(move || {
+        let parsed: Result<lyrion_lyrics::LyricTimeline, lyrion_lyrics::LyricParseError> =
+            match format.as_str() {
+                "plain" => Ok(lyrion_lyrics::parse_plain(&content)),
+                _ => lyrion_lyrics::parse_lrc(&content),
+            };
+        parsed.map_err(|e| ApiError::validation(format!("lyrics parse failed: {e}")))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn providers_list(state: State<'_, AppState>) -> ApiResult<Vec<ProviderInfo>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || db.list_provider_infos()).await
@@ -781,6 +794,7 @@ pub fn run() {
             library_get_playlist,
             library_get_playlist_tracks,
             library_get_history,
+            lyrics_parse,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -1014,7 +1028,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 41, "expected 41 Tauri commands");
+        assert_eq!(bodies.len(), 42, "expected 42 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",
@@ -1136,5 +1150,28 @@ mod tests {
             assert_eq!(err.code, ApiErrorCode::Validation);
             assert_eq!(err.message, "queue index is out of range");
         }
+    }
+
+    #[test]
+    fn lyrics_parse_returns_timeline_for_lrc_and_plain() {
+        let lrc = "[00:01.00]first\n[00:03.50]second";
+        let timeline = tauri::async_runtime::block_on(lyrics_parse(lrc.to_string(), "lrc".to_string())).unwrap();
+        assert_eq!(timeline.lines.len(), 2);
+        assert_eq!(timeline.lines[0].time_ms, 1000);
+        assert_eq!(timeline.lines[1].time_ms, 3500);
+        assert!(timeline.is_timed());
+
+        let plain = "line one\nline two";
+        let plain_timeline = tauri::async_runtime::block_on(lyrics_parse(plain.to_string(), "plain".to_string())).unwrap();
+        assert_eq!(plain_timeline.lines.len(), 2);
+        assert!(plain_timeline.lines.iter().all(|l| l.time_ms == -1));
+        assert!(!plain_timeline.is_timed());
+    }
+
+    #[test]
+    fn lyrics_parse_maps_malformed_lrc_to_validation_error() {
+        let err = tauri::async_runtime::block_on(lyrics_parse("[00:xx]bad".to_string(), "lrc".to_string())).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::Validation);
+        assert!(err.message.contains("lyrics parse failed"));
     }
 }

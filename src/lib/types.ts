@@ -455,3 +455,27 @@ export interface DiagnosticsData {
     Pick<ProviderInfo, "id" | "kind" | "name" | "enabled" | "removed" | "status" | "statusMessage" | "lastErrorCode">
   >;
 }
+
+/** A single timed lyric line, mirroring the Rust `LyricLine` DTO. */
+export interface LyricLine {
+  timeMs: number;
+  text: string;
+}
+
+/** Lyric metadata carried by LRC header tags, mirroring `LyricMeta`. */
+export interface LyricMeta {
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  author: string | null;
+  offsetMs: number;
+}
+
+/** A parsed lyric timeline, mirroring the Rust `LyricTimeline` DTO. */
+export interface LyricsTimeline {
+  meta: LyricMeta;
+  lines: LyricLine[];
+}
+
+/** Lyrics parse format: `lrc` (timed) or `plain` (untimelined). */
+export type LyricsFormat = "lrc" | "plain";

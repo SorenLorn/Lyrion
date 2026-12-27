@@ -207,6 +207,7 @@ import { refreshPrefetchAfterQueueEdit } from './services/prefetchService';
 import { FoliumStageLayerSlot } from './mods/folium/registries/stageLayers';
 import { runsOnWindows } from './utils/platform';
 import { isLyrionPlaybackActive, lyrionSeek } from './services/lyrionPlaybackBridge';
+import { isTauriRuntime } from '../../src/adapters/lyrion/runtime';
 
 const LOCAL_MUSIC_UPDATED_EVENT = 'folia-local-music-updated';
 const DEV_DEBUG_SHORTCUT_LABEL = 'Alt+Shift+D';
@@ -284,7 +285,7 @@ export default function App() {
         isDevDebugOverlayVisible: state.isDevDebugOverlayVisible,
     })));
     const isDev = import.meta.env.DEV;
-    const isElectronWindow = Boolean((window as typeof window & { electron?: unknown; }).electron);
+    const isElectronWindow = Boolean((window as typeof window & { electron?: unknown; }).electron) && !isTauriRuntime();
     const lyrionPlaybackActive = isLyrionPlaybackActive();
 
     // Player Data
@@ -332,7 +333,10 @@ export default function App() {
 
     const startupExperience = useStartupExperienceGate();
 
-    useEffect(() => initializeSyncCoordinator(), []);
+    useEffect(() => {
+        if (isLyrionPlaybackActive()) return;
+        initializeSyncCoordinator();
+    }, []);
 
     const loadNavidromeFavorites = useCallback(async () => {
         if (!navidromeEnabled) {

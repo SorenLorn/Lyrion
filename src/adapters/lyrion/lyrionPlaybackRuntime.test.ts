@@ -329,6 +329,74 @@ describe("lyrion playback runtime queue editing integration", () => {
     expect(mocks.playbackState.queueIdentityStatus).toBe("web");
   });
 
+  it("fails closed when the authoritative index does not match the playing track (no client re-derivation)", async () => {
+    let snapshot = makeSnapshot(
+      makeQueueSnapshot({
+        revision: 1,
+        currentIndex: 1,
+        items: [trackAFirst, trackASecond],
+        itemIds: ["qi-a1", "qi-a2"],
+      }),
+      "track-a",
+      1,
+    );
+    const listeners = new Set<() => void>();
+    const adapter = {
+      getSnapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      getPositionSeconds: () => 1,
+      refresh: vi.fn(async () => {}),
+      removeQueueItem: vi.fn(async () => snapshot.queue),
+      moveQueueItem: vi.fn(async () => snapshot.queue),
+    };
+    const emit = () => {
+      for (const listener of [...listeners]) listener();
+    };
+
+    const uninstall = runtimeModule.installLyrionPlaybackRuntime({ playerAdapter: adapter });
+    try {
+      // Authoritative index 1 -> the second duplicate entry.
+      emit();
+      expect(mocks.makeSongCurrent).toHaveBeenCalledWith(
+        expect.objectContaining({ title: "Second A" }),
+      );
+
+      // Mismatch: the authoritative index now points at a different track
+      // while `trackId` still names a duplicate elsewhere. The client must not
+      // re-derive the index via findIndex (it would resolve the first
+      // duplicate and show the wrong song); it fails closed instead.
+      snapshot = {
+        ...snapshot,
+        trackId: "track-a",
+        currentIndex: 0,
+        queue: makeQueueSnapshot({
+          revision: 2,
+          currentIndex: 0,
+          items: [trackB, trackAFirst],
+          itemIds: ["qi-b", "qi-a1"],
+        }),
+      };
+      emit();
+      // The client must not re-derive the index via findIndex (it would
+      // resolve the first duplicate and show "First A"); the mismatch falls
+      // back to the cached song for the same trackId, so the correct duplicate
+      // ("Second A") stays and the wrong one never appears.
+      expect(mocks.playbackState.currentSong).toEqual(
+        expect.objectContaining({ title: "Second A" }),
+      );
+      expect(mocks.playbackState.queueCurrentItem).toEqual({ index: 0, itemId: "qi-b" });
+    } finally {
+      uninstall();
+    }
+    expect(mocks.playbackState.queueCurrentItem).toBeNull();
+    expect(mocks.playbackState.queueIdentityStatus).toBe("web");
+  });
+
   it("fails closed while the adapter is not ready or sync is pending, then restores identity", async () => {
     let snapshot = makeSnapshot(
       makeQueueSnapshot({

@@ -244,6 +244,16 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       calls.push("library_get_history");
       return Promise.resolve(emptyPage());
     },
+    lyricsParse: (content: string, format: string) => {
+      calls.push("lyrics_parse");
+      return Promise.resolve({
+        meta: { title: null, artist: null, album: null, author: null, offsetMs: 0 },
+        lines: format === "plain"
+          ? content.split("\n").filter((l) => l.trim() !== "")
+              .map((text) => ({ timeMs: -1, text }))
+          : [],
+      });
+    },
     providersList: () => {
       calls.push("providers_list");
       return Promise.resolve(state.providers);

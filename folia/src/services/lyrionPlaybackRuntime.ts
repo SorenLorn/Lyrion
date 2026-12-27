@@ -158,20 +158,19 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
   ): { trackId: string | null; song: SongResult | null } => {
     if (snapshot.trackId) {
       const queue = snapshot.queue;
-      let queueIndex = -1;
+      // `currentIndex` is authoritative and comes from Rust; the client never
+      // re-derives it. When the item at the authoritative index does not match
+      // the playing track, fail closed to the cached song (only if it still
+      // belongs to this track) instead of guessing via `findIndex`, which would
+      // resolve the first duplicate track id and could show the wrong song.
+      const authoritativeIndex = queue.currentIndex;
       if (
-        queue.currentIndex !== null &&
-        queue.currentIndex >= 0 &&
-        queue.currentIndex < queue.items.length &&
-        queue.items[queue.currentIndex]?.id === snapshot.trackId
+        authoritativeIndex !== null &&
+        authoritativeIndex >= 0 &&
+        authoritativeIndex < queue.items.length &&
+        queue.items[authoritativeIndex]?.id === snapshot.trackId
       ) {
-        queueIndex = queue.currentIndex;
-      }
-      if (queueIndex < 0) {
-        queueIndex = queue.items.findIndex((item) => item.id === snapshot.trackId);
-      }
-      if (queueIndex >= 0) {
-        const song = queueSongs[queueIndex] ?? null;
+        const song = queueSongs[authoritativeIndex] ?? null;
         if (song) return { trackId: snapshot.trackId, song };
       }
       if (cachedCurrentSong && cachedCurrentTrackId === snapshot.trackId) {

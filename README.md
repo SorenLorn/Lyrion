@@ -1,5 +1,10 @@
 # Lyrion
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/lyrion-logo-white.svg">
+  <img src="assets/logo/lyrion-lockup.png" alt="Lyrion" width="320">
+</picture>
+
 Lyrion is a lightweight, local-first desktop music player written in Rust with a
 Tauri 2 + React + TypeScript frontend, CPAL/Symphonia audio, and SQLite storage.
 

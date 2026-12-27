@@ -5,6 +5,8 @@
 > 基线：分支 `main`，HEAD `e7abb6897a9bf7dc271be45eb745b0c3c58692ed`（与 `origin/main` 一致），工作区干净。
 >
 > 状态声明：M2-C.3 当前验收状态为 **CONDITIONAL PASS**（见 `docs/M2C3_FINAL_GATE_CLOSURE_REPORT.md`），**不是**正式 PASS。本文档不改变该结论。
+>
+> 注：本文引用的 `TAURI_API_CONTRACT.md`、`PERFORMANCE_TARGETS.md`、`FRONTEND_ARCHITECTURE.md` 为**仓库外研究文档**（位于 `Folia-Research/architecture/`），不在本仓库内，链接需以该外部路径为准。
 
 ---
 
@@ -142,7 +144,7 @@
 
 ### 6.1 分层与权威边界
 
-```
+```text
 React 组件 (pages/components)
    │  只读订阅 + 命令派发
 Store 层 (useSyncExternalStore, 无外部库)

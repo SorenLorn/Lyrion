@@ -8,25 +8,44 @@
 Lyrion is a lightweight, local-first desktop music player written in Rust with a
 Tauri 2 + React + TypeScript frontend, CPAL/Symphonia audio, and SQLite storage.
 
-> **Status: M0 engineering skeleton.** This repository currently contains only
-> the compilable project skeleton and CI/license gates. No player features are
-> implemented yet. Architecture documentation lives outside this repository in
-> the research workspace (`Folia-Research/architecture/`).
+> **Status: core engine and playback integration implemented.** The Rust workspace
+> provides the audio engine, playback control layer, local library scanning,
+> lyrics parsing, and SQLite storage. The React/TypeScript frontend drives
+> playback and library management through a single Tauri IPC boundary. Some
+> capabilities (online providers, full player UI, queue persistence) are still
+> in progress. Architecture and stage reports live under [`docs/`](docs/README.md).
 
-## M0 scope
+## Implemented
 
-- Rust workspace: `lyrion-core`, `lyrion-db`, `lyrion-audio`, `lyrion-lyrics`,
-  `lyrion-providers`, and the Tauri host `lyrion` (`src-tauri`).
-- Minimal React + TypeScript + Vite frontend shell.
-- GitHub Actions CI: Rust format, Clippy, compile check, TypeScript typecheck,
-  frontend build, dependency license gates.
-- MIT license (`Copyright (c) 2026 SorenLorn`).
+- **Rust workspace**: `lyrion-core` (domain DTO/errors/paths), `lyrion-db`
+  (SQLite, migrations, repositories), `lyrion-audio` (CPAL/Symphonia engine,
+  R1 dual-ring, callback-safe realtime path), `lyrion-lyrics` (LRC/plain
+  parsing), `lyrion-providers` (local scan/metadata/fingerprint), and the Tauri
+  host `lyrion` (`src-tauri`).
+- **Audio engine**: `AudioEngine` control thread, Symphonia local decoding,
+  rubato resampling, volume/mute, output-device switching, seek/epoch, and
+  diagnostics.
+- **Playback integration**: `PlayerService` event loop, queue model
+  (repeat/shuffle/revision), `player_*` IPC commands, and `player:*` events.
+- **Queue editing**: `player_remove_queue_item` / `player_move_queue_item`
+  with expected-revision concurrency control.
+- **Local library**: folder scan, metadata, fingerprint, root-level integrity,
+  and SQLite persistence.
+- **Frontend**: React + TypeScript + Vite shell with a single IPC boundary
+  (`src/lib/ipc.ts`), adapters and stores, Vitest + Testing Library tests.
+- **CI**: Rust format, Clippy, tests, TypeScript typecheck, frontend build,
+  and dependency license gates.
+- **MIT license** (`Copyright (c) 2026 SorenLorn`).
 
-## Not in M0
+## Not yet implemented
 
-Audio playback engine, CPAL callbacks, Symphonia decoding, SQLite business
-schema/data layer, Navidrome client, lyrics parsing/UI, player UI, theme system,
-plugin system, AI, telemetry, auto-update, third-party online sources.
+- **Online providers** (Navidrome/HTTP streaming) — local-library only for now.
+- **Full player UI and theme system** — the Folia frontend is reused through an
+  adapter layer, not a from-scratch UI.
+- **Queue/session persistence, playback-history writes, playlist writes** —
+  schema exists, writers not yet wired.
+- **Opus decoding** — `symphonia-opus` remains a candidate (pending POC).
+- **Plugin system, AI, telemetry, auto-update.**
 
 ## Architecture boundaries (must remain true)
 
@@ -52,6 +71,7 @@ plugin system, AI, telemetry, auto-update, third-party online sources.
 npm ci
 npm run typecheck
 npm run build
+npm run test
 npm run license:check
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

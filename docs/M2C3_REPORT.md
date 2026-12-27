@@ -1,7 +1,7 @@
 # M2-C.3 阶段 A 实施报告
 
-对应设计：[docs/M2C3_DESIGN.md](file:///G:/Github-Warehouse/Lyrion/docs/M2C3_DESIGN.md)（v3）
-变更明细：[docs/M2C3_CHANGELOG.md](file:///G:/Github-Warehouse/Lyrion/docs/M2C3_CHANGELOG.md)
+对应设计：[docs/M2C3_DESIGN.md](M2C3_DESIGN.md)（v3）
+变更明细：[docs/M2C3_CHANGELOG.md](M2C3_CHANGELOG.md)
 
 ## 1. 实施范围
 

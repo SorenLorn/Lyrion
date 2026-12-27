@@ -155,12 +155,12 @@
 
 ### 6.1 单元测试
 
-```
+```text
 命令：cargo test --manifest-path G:\Github-Warehouse\Lyrion\Cargo.toml -p lyrion
 退出码：0
 ```
 
-```
+```text
 running 32 tests
 ... (全部 ok) ...
 test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
@@ -181,7 +181,7 @@ Doc-tests lyrion_lib: 0 passed; 0 failed
 
 ### 6.2 格式检查
 
-```
+```text
 命令：cargo fmt --manifest-path G:\Github-Warehouse\Lyrion\Cargo.toml --all -- --check
 退出码：0
 ```
@@ -190,7 +190,7 @@ Doc-tests lyrion_lib: 0 passed; 0 failed
 
 ### 6.3 Clippy
 
-```
+```text
 命令：cargo clippy --manifest-path G:\Github-Warehouse\Lyrion\Cargo.toml -p lyrion --all-targets -- -D warnings
 退出码：0
 ```

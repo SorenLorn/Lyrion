@@ -1,6 +1,8 @@
 # Lyrion M2-C.3 阶段 A 实施后冻结与复审准备报告
 
 > 本报告为**只读审查准备材料**。冻结要求：不开始 M2-D、不开始新功能、不新增提交、不重写/回退 `2f639cb`、保留工作区与测试结果。本报告文件本身不提交。
+>
+> 状态：**STALE**（CI Run `50868834181` 结论已勘误，原文保留，以 §2 末「勘误说明」为准）。
 
 ## 1. Git 状态
 
@@ -14,7 +16,7 @@
 
 ### 1.1 `2f639cb` 完整文件变更列表（14 个文件）
 
-```
+```text
 crates/lyrion-audio/src/bin/m2b-engine.rs
 crates/lyrion-audio/src/engine.rs
 crates/lyrion-audio/src/engine_tests.rs
@@ -33,7 +35,7 @@ src/test/mockIpc.ts
 
 ### 1.2 与父提交的 diff 统计
 
-```
+```diff
 14 files changed, 2405 insertions(+), 525 deletions(-)
 ```
 
@@ -170,7 +172,7 @@ src/test/mockIpc.ts
 
 ## 4. 超范围变更登记
 
-对照设计 [docs/M2C3_DESIGN.md](file:///G:/Github-Warehouse/Lyrion/docs/M2C3_DESIGN.md) §7「修改文件清单（预计）」，以下 3 个文件**超出**设计清单边界，其余 11 个文件均在清单内。
+对照设计 [docs/M2C3_DESIGN.md](M2C3_DESIGN.md) §7「修改文件清单（预计）」，以下 3 个文件**超出**设计清单边界，其余 11 个文件均在清单内。
 
 ### 4.1 `crates/lyrion-audio/src/bin/m2b-engine.rs`（超范围）
 
@@ -218,13 +220,13 @@ src/test/mockIpc.ts
 
 **结论：不存在「把当前播放曲目的 trackId 错误赋给本次错误」的队列误归因；但存在两处需复审知悉的语义边界。**
 
-### 6.1 实现事实（[service.rs](file:///G:/Github-Warehouse/Lyrion/src-tauri/src/player/service.rs#L930)）
+### 6.1 实现事实（[service.rs](../src-tauri/src/player/service.rs#L930)）
 
 `emit_command_error()` 的 `trackId` **只取 `self.engine.snapshot().track_id`**，全文不读取 `queue.current_track_id()` 或任何队列字段——满足设计 §4.2.7「不得取队列」的硬约束。调用点仅两处：`complete_engine_command()`（引擎命令 `Err`）与 `handle_repeat_one_replay()`（Repeat::One 的 seek/play `Err`）。
 
 ### 6.2 引擎侧 Load 失败：归属正确
 
-引擎 `handle_load`（[engine.rs](file:///G:/Github-Warehouse/Lyrion/crates/lyrion-audio/src/engine.rs#L1008)）在**任何失败分支前**先执行 `self.track_id = track_id`（源缺失分支在 `enter_error` 前设置，行 1045；后端/解码失败在行 1057 设置）。因此 Load 类引擎失败时 `snapshot.track_id` 是**本次尝试加载的目标曲目**，不是当前播放曲目——归属正确，符合设计 §4.2.7 表格第一行。
+引擎 `handle_load`（[engine.rs](../crates/lyrion-audio/src/engine.rs#L1008)）在**任何失败分支前**先执行 `self.track_id = track_id`（源缺失分支在 `enter_error` 前设置，行 1045；后端/解码失败在行 1057 设置）。因此 Load 类引擎失败时 `snapshot.track_id` 是**本次尝试加载的目标曲目**，不是当前播放曲目——归属正确，符合设计 §4.2.7 表格第一行。
 
 ### 6.3 纯参数校验失败：分路径分析
 

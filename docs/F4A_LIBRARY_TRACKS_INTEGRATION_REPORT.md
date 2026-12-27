@@ -3,7 +3,7 @@
 - 日期：2026-12-23
 - 基线：Lyrion HEAD `98b77f37562ce1e10ae1ee152f1b4b5e9c1e30ea`（`feat(folia): import Folia frontend and wire F1/F3 Tauri playback`），工作区起始干净
 - 上游：Folia Major `0.8.4`，commit `20381e2ad5faa65f5effd6419c918ab10c8d1761`
-- 阶段依据：[FOLIA_FRONTEND_MIGRATION_AUDIT.md](file:///G:/Github-Warehouse/Lyrion/docs/FOLIA_FRONTEND_MIGRATION_AUDIT.md) §11 F4（本阶段为 F4-A 曲目列表只读接入）
+- 阶段依据：[FOLIA_FRONTEND_MIGRATION_AUDIT.md](FOLIA_FRONTEND_MIGRATION_AUDIT.md) §11 F4（本阶段为 F4-A 曲目列表只读接入）
 - 范围：Rust Library IPC → `libraryAdapter` → Folia 原版曲库 UI → 点击曲目 → 现有 F3 播放链路。**未新增/修改任何 Rust IPC 命令、SQLite Schema/Migration、扫描/导入、队列编辑、歌单/收藏/历史写入、在线 Provider、封面/歌词/设置写入、AudioEngine/PlayerService/状态机**；未删除或重写 Folia 原版 UI；未删除/改写 Folia 版权头；未 commit / push。
 
 ---
@@ -130,7 +130,7 @@ Folia 侧实际调用：
 
 ## 4. Folia 原版组件接入路径
 
-```
+```text
 Folia 启动 (index.tsx)
   → installLyrionFoliaBridge()  [Tauri only]
   → installLyrionPlaybackRuntime(bridge)   [F3]

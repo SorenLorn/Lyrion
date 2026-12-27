@@ -299,7 +299,7 @@
 
 ### 9.1 推荐目录结构（保持上游可同步）
 
-```
+```text
 Lyrion/
   folia/                              # 新增：Folia 上游前端 vendored 子树（AGPL-3.0）
     src/                              # 原样保留 Folia src/ 结构（组件/页面/store/service/utils）

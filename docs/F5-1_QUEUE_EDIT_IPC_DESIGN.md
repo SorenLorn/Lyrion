@@ -303,7 +303,7 @@ MoveQueueItem {
 
 ### C.1 数据结构与不变量（核对 queue.rs 真实字段后）
 
-```
+```text
 items:    Vec<TrackSummary>  // 用户可见队列列表顺序（QueueTab 显示的就是它）
 item_ids: Vec<QueueItemId>   // 新增，与 items 一一对齐
 order:    Vec<u32>           // 固定播放顺序，是 0..n 的排列（shuffle off 时 = 0..n）
@@ -344,7 +344,7 @@ revision: u64
 
 设 `n = items.len()`；定义 items 列表下标映射函数 `map(i)`（旧下标 → 新下标，`0..n` 上的双射）：
 
-```
+```text
 map(i) =
   to                    if i == from
   i - 1                 if from < i <= to        // 被移项向后移动，中间项左移
@@ -376,7 +376,7 @@ map(i) =
 
 **完整映射规则**：
 
-```
+```text
 prefix_new = [ map(i) for i in prefix_old ]           // 顺序不变，仅下标重映射
 
 moved_in_prefix = (old position of `from` in order) 存在且 <= pos   // pos=None 时为 false
@@ -638,7 +638,7 @@ interface LyrionPlaybackRuntime {
 
 ### E.5 时序示意（移动当前项，shuffle on）
 
-```
+```text
 UI: drag / 按钮 → createQueueMutations(Lyrion 分支)
   → lyrionResolveQueueEditTarget(playQueue, index)  // WeakMap → { queueItemId, expectedRevision(渲染时) }
   → runtime.moveQueueItem(queueItemId, toIndex, expectedRevision) → runCommand

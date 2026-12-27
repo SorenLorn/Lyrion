@@ -59,7 +59,7 @@
 
 ## 4. 扫描状态机
 
-```
+```text
 Queued ──(job 启动)──> Running ──(全部 root 完成)──> Completed
                         │
                         ├──(任一 root 失败且无成功)──> Failed
@@ -190,7 +190,7 @@ Queued ──(job 启动)──> Running ──(全部 root 完成)──> Compl
 
 工作区仅含 F4-D.1 相关改动，无无关文件：
 
-```
+```diff
  M crates/lyrion-db/src/error.rs
  M crates/lyrion-db/src/repo_scan.rs
  M crates/lyrion-db/src/tests.rs

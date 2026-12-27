@@ -1,8 +1,9 @@
 # Lyrion M2-C — Host 播放集成架构设计
 
-> 阶段：M2-C 架构设计（只设计，不实现）
+> 阶段：M2-C 架构设计（**设计文档，已实施**）
 > 依据：当前仓库代码（commit `d9b1431`，M2-B.1 回调安全修复已合入）
-> 相关文档：`M2C_IPC_CONTRACT.md`、`M2C_STATE_MACHINE.md`、`M2C_OPEN_DECISIONS.md`
+> 实施状态：**M2-C 已实施**，见 [`M2C_REPORT.md`](M2C_REPORT.md)。本文档保留设计阶段的原始描述，供追溯设计依据与实现对应关系。
+> 相关文档：[`M2C_IPC_CONTRACT.md`](M2C_IPC_CONTRACT.md)、[`M2C_STATE_MACHINE.md`](M2C_STATE_MACHINE.md)、[`M2C_OPEN_DECISIONS.md`](M2C_OPEN_DECISIONS.md)
 
 ---
 
@@ -149,7 +150,7 @@ flowchart TD
 
 ### 3.3 模块布局（M2-C 实施建议）
 
-```
+```text
 src-tauri/src/
   lib.rs                    # 注册新 Command；AppState 增加 PlayerService
   player/

@@ -125,7 +125,7 @@
 
 ### 4.1 首页本地专辑 / 歌手列表
 
-```
+```text
 useLibraryHomeLocal
   → useLyrionLibrarySnapshot()   (runtime loadSongs: listAllTracks + listAllAlbums + listAllArtists)
   → buildLocalHomeGroups(localSongs, t, catalog?, coverAssetUrl, { albums, artists })
@@ -137,7 +137,7 @@ useLibraryHomeLocal
 
 ### 4.2 专辑详情
 
-```
+```text
 首页专辑卡（或歌手页专辑卡 / 曲目专辑链接）
   → GridViewOverlayHost.handlePushAlbumCollection（Tauri 分支）
       toEntityId(albumId) → 拒绝空/undefined；findLyrionAlbum(id) 取真实摘要；不访问 Dexie catalog
@@ -157,7 +157,7 @@ useLibraryHomeLocal
 
 ### 4.3 歌手详情
 
-```
+```text
 首页歌手卡 → descriptor { source:'local', id:<真实 artist id>, type:'artist', name, trackCount, albumCount, songIds: [] }
   → useArtistResource(key=collectionKey)
   → artistResource.service: source==='local' && isLyrionLibraryActive()

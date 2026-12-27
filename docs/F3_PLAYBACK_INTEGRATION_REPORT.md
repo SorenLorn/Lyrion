@@ -2,8 +2,8 @@
 
 - 日期：2026-12-23
 - 基线：Lyrion HEAD `495ba3b`（`feat(m2d): add player store and library read IPC (phases 1-2)`）；F1-A / F1-B / F1-C / F1-C.1 改动仍在工作区（未提交）
-- 上游：Folia Major `0.8.4`，commit `20381e2ad5faa65f5effd6419c918ab10c8d1761`（见 [UPSTREAM.md](file:///G:/Github-Warehouse/Lyrion/folia/UPSTREAM.md)）
-- 阶段依据：[FOLIA_FRONTEND_MIGRATION_AUDIT.md](file:///G:/Github-Warehouse/Lyrion/docs/FOLIA_FRONTEND_MIGRATION_AUDIT.md) §11 F3；前置报告 [F1A_FOLIA_FRONTEND_IMPORT_REPORT.md](file:///G:/Github-Warehouse/Lyrion/docs/F1A_FOLIA_FRONTEND_IMPORT_REPORT.md)、[F1B_LYRION_ADAPTER_REPORT.md](file:///G:/Github-Warehouse/Lyrion/docs/F1B_LYRION_ADAPTER_REPORT.md)、[F1C_TAURI_WEBVIEW_ACCEPTANCE.md](file:///G:/Github-Warehouse/Lyrion/docs/F1C_TAURI_WEBVIEW_ACCEPTANCE.md)、[F1C1_DESKTOP_INTEGRATION_FIX_REPORT.md](file:///G:/Github-Warehouse/Lyrion/docs/F1C1_DESKTOP_INTEGRATION_FIX_REPORT.md)
+- 上游：Folia Major `0.8.4`，commit `20381e2ad5faa65f5effd6419c918ab10c8d1761`（见 [UPSTREAM.md](../folia/UPSTREAM.md)）
+- 阶段依据：[FOLIA_FRONTEND_MIGRATION_AUDIT.md](FOLIA_FRONTEND_MIGRATION_AUDIT.md) §11 F3；前置报告 [F1A_FOLIA_FRONTEND_IMPORT_REPORT.md](F1A_FOLIA_FRONTEND_IMPORT_REPORT.md)、[F1B_LYRION_ADAPTER_REPORT.md](F1B_LYRION_ADAPTER_REPORT.md)、[F1C_TAURI_WEBVIEW_ACCEPTANCE.md](F1C_TAURI_WEBVIEW_ACCEPTANCE.md)、[F1C1_DESKTOP_INTEGRATION_FIX_REPORT.md](F1C1_DESKTOP_INTEGRATION_FIX_REPORT.md)
 - 范围：把 Lyrion 既有 Rust 播放权威（`player_get_state` / `player_get_queue` / `player_*` 命令 / 六类 `player:*` 事件）接入 Folia 原版播放 UI 与 Store；**未修改** Rust 音频引擎、`src-tauri/src/player/**`、SQLite Schema、既有 IPC 命令语义；未重写/删除 Folia UI；未 commit / push。
 
 ---
@@ -33,7 +33,7 @@
 
 ### 1.1 目标链路
 
-```
+```text
 Folia 原版 React UI（App / FloatingPlayerControls / UnifiedPanel / Settings / Hooks）
         │  读取派生视图：usePlaybackStore、useAudioSettingsStore（仅作为 view model）
         ▼

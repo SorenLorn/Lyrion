@@ -74,6 +74,8 @@
 | `npm test`（vitest） | PASS（26 files / 163 tests，0 failed） |
 | `npm run build`（生产构建） | PASS（exit 0） |
 
+> 口径说明：上表 `npm test` 为全量 `vitest run`（26 files / 163 tests）；§10 独立复审中的「22 文件 / 144 测试」为针对 `src/adapters/lyrion` 与 `src/stores/playbackFreshness.test.ts` 的定向子集运行，两者范围不同，均为真实执行结果。
+
 ## 8. 未解决问题
 
 见审计文档 §8 决策记录：播放历史写入、歌单写入、队列/会话持久化、双状态源去重、TS 重算 currentIndex、完整歌词/在线 Provider IPC 迁移。均为需决策的大型功能或启动流程变更，不构成阻断性架构缺陷。

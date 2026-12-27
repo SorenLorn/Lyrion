@@ -2,7 +2,7 @@
 
 - 日期：2026-12-23
 - 基线：Lyrion HEAD `495ba3b1a2213f89e3fdcc1d4782f49d0103146d`；F1-A / F1-B / F1-C 改动仍在工作区（未提交）
-- 输入问题来源：[F1C_TAURI_WEBVIEW_ACCEPTANCE.md](file:///G:/Github-Warehouse/Lyrion/docs/F1C_TAURI_WEBVIEW_ACCEPTANCE.md) §9 第 1–4 项
+- 输入问题来源：[F1C_TAURI_WEBVIEW_ACCEPTANCE.md](F1C_TAURI_WEBVIEW_ACCEPTANCE.md) §9 第 1–4 项
 - 范围：仅修复 F1-C 发现的四项桌面集成问题；未实现播放控制/曲库业务，未修改 Rust AudioEngine / SQLite Schema / 播放状态机，未删除或重写 Folia UI，未开始 F3，未 commit / push。
 
 ---

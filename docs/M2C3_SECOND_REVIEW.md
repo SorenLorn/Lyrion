@@ -3,6 +3,7 @@
 > 复审日期：2026-12-22
 > 复审性质：**只读审查**（未修改任何业务代码、测试或既有审计报告）
 > 复审基准：`docs/M2C3_DESIGN.md`（v3）、`docs/M2C_IPC_CONTRACT.md`、`docs/M2C3_POST_IMPLEMENTATION_AUDIT.md`（第一轮）
+> 状态：**STALE**（CI Run `50868834181` 结论已勘误，原文保留，以文末「勘误说明」为准）。
 > **[勘误 2026-12-22]** 本报告中关于 CI Run `50868834181` 成功的陈述有误：该 Run 实际为 **FAILURE**（Rust job 在 `Cargo test` 失败，后续 5 步 skipped）。原文保留不改，具体事实见文末「勘误说明」；受影响的原文位置：§2（本地验证结果表）、§3（P3-4）、§10 末段、§12、§14 风险表与最终结论。
 
 ---
@@ -22,7 +23,7 @@
 
 `2f639cb` 完整文件变更列表：
 
-```
+```diff
 crates/lyrion-audio/src/bin/m2b-engine.rs |  48 +-
 crates/lyrion-audio/src/engine.rs         | 434 +++++++++++---
 crates/lyrion-audio/src/engine_tests.rs   | 939 +++++++++++++++++++++++++++++-

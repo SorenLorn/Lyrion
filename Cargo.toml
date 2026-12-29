@@ -50,3 +50,21 @@ tauri-plugin-single-instance = "2.5.5"
 # F1-C.1: official opener plugin so `openExternalUrl` really hands the URL to
 # the system browser (MIT OR Apache-2.0; requires tauri ^2.12, we run 2.13.1).
 tauri-plugin-opener = "2.7.3"
+
+# Release profile for shipping builds (tauri build --release):
+# - thin LTO + single codegen unit: smaller binary, faster cross-crate inlining
+#   in the audio/DB hot paths, at the cost of a longer release build;
+# - opt-level = "s": optimize non-hot code for size (shorter startup paging);
+# - strip: drop debug/symbol tables from the shipped exe (not needed at runtime).
+# Panic strategy stays "unwind" on purpose: PlayerService catches panics in the
+# player loop thread via `catch_unwind` so a loop panic cannot silently kill it.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+# The audio engine (decode / resample / output) stays at full speed: this is the
+# real-time hot path where frame deadlines matter.
+[profile.release.package.lyrion-audio]
+opt-level = 3

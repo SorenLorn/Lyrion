@@ -1155,14 +1155,18 @@ mod tests {
     #[test]
     fn lyrics_parse_returns_timeline_for_lrc_and_plain() {
         let lrc = "[00:01.00]first\n[00:03.50]second";
-        let timeline = tauri::async_runtime::block_on(lyrics_parse(lrc.to_string(), "lrc".to_string())).unwrap();
+        let timeline =
+            tauri::async_runtime::block_on(lyrics_parse(lrc.to_string(), "lrc".to_string()))
+                .unwrap();
         assert_eq!(timeline.lines.len(), 2);
         assert_eq!(timeline.lines[0].time_ms, 1000);
         assert_eq!(timeline.lines[1].time_ms, 3500);
         assert!(timeline.is_timed());
 
         let plain = "line one\nline two";
-        let plain_timeline = tauri::async_runtime::block_on(lyrics_parse(plain.to_string(), "plain".to_string())).unwrap();
+        let plain_timeline =
+            tauri::async_runtime::block_on(lyrics_parse(plain.to_string(), "plain".to_string()))
+                .unwrap();
         assert_eq!(plain_timeline.lines.len(), 2);
         assert!(plain_timeline.lines.iter().all(|l| l.time_ms == -1));
         assert!(!plain_timeline.is_timed());
@@ -1170,7 +1174,11 @@ mod tests {
 
     #[test]
     fn lyrics_parse_maps_malformed_lrc_to_validation_error() {
-        let err = tauri::async_runtime::block_on(lyrics_parse("[00:xx]bad".to_string(), "lrc".to_string())).unwrap_err();
+        let err = tauri::async_runtime::block_on(lyrics_parse(
+            "[00:xx]bad".to_string(),
+            "lrc".to_string(),
+        ))
+        .unwrap_err();
         assert_eq!(err.code, ApiErrorCode::Validation);
         assert!(err.message.contains("lyrics parse failed"));
     }

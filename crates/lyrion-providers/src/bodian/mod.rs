@@ -908,6 +908,108 @@ fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
 }
 
+impl BodianClient {
+    /// Download an audio URL to `dest` (atomic write via a temporary file).
+    ///
+    /// Refuses non-http(s) URLs and caps the download at 512 MiB so a bad
+    /// answer cannot fill the disk. Returns the number of bytes written.
+    pub fn download_audio(&self, url: &str, dest: &std::path::Path) -> ApiResult<u64> {
+        if !is_http_url(url) {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                "bodian returned a non-http audio URL",
+            ));
+        }
+        const MAX: u64 = 512 * 1024 * 1024;
+        let response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .map_err(|e| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    format!("bodian audio download: {e}"),
+                )
+            })?;
+        if !response.status().is_success() {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("bodian audio HTTP {}", response.status().as_u16()),
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ApiError::new(ApiErrorCode::IoError, format!("create cache dir: {e}"))
+            })?;
+        }
+        let tmp = dest.with_extension(format!(
+            "{}.part",
+            dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
+        ));
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| ApiError::new(ApiErrorCode::IoError, format!("create cache file: {e}")))?;
+        let mut reader = response;
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| {
+                ApiError::new(ApiErrorCode::ProviderNetwork, format!("download read: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > MAX {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    "bodian audio download exceeded size limit",
+                ));
+            }
+            std::io::Write::write_all(&mut file, &buf[..n])
+                .map_err(|e| ApiError::new(ApiErrorCode::IoError, format!("cache write: {e}")))?;
+        }
+        drop(file);
+        std::fs::rename(&tmp, dest)
+            .map_err(|e| ApiError::new(ApiErrorCode::IoError, format!("cache rename: {e}")))?;
+        Ok(total)
+    }
+
+    /// Metadata + audio for a track id of the form `online:bodian:<musicId>`.
+    ///
+    /// `freeSign` comes from the song detail; quality defaults to `high`.
+    pub fn resolve_online_track(
+        &self,
+        music_id: &str,
+        quality: &str,
+        cache_dir: &std::path::Path,
+    ) -> ApiResult<(BodianSong, std::path::PathBuf)> {
+        let song = self.song_detail(music_id)?;
+        let free_sign = song
+            .data
+            .get("freeSign")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let audio = self.audio_source(music_id, &free_sign, quality)?;
+        let ext = if audio.quality == "lossless" {
+            "flac"
+        } else {
+            "mp3"
+        };
+        let dest = cache_dir.join(format!("bodian-{music_id}.{ext}"));
+        let needs_download = match std::fs::metadata(&dest) {
+            Ok(meta) => meta.len() == 0,
+            Err(_) => true,
+        };
+        if needs_download {
+            self.download_audio(&audio.url, &dest)?;
+        }
+        Ok((song, dest))
+    }
+}
+
 fn value_id(value: &Value) -> Option<String> {
     match value {
         Value::String(s) if !s.is_empty() => Some(s.clone()),

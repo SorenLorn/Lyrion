@@ -87,7 +87,20 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         muted: settings.audio.muted,
         ..EngineOptions::default()
     };
-    let player = PlayerService::start(handle.clone(), Arc::clone(&db), engine_options)?;
+    let bodian_slot: Arc<Mutex<Option<lyrion_providers::BodianClient>>> =
+        Arc::new(Mutex::new(None));
+    let online_resolver: Arc<dyn crate::player::OnlineResolver> =
+        Arc::new(crate::player::BodianOnlineResolver::new(
+            Arc::clone(&bodian_slot),
+            bodian_device_id(&data_dir),
+            data_dir.join("online_audio"),
+        ));
+    let player = PlayerService::start(
+        handle.clone(),
+        Arc::clone(&db),
+        engine_options,
+        Some(online_resolver),
+    )?;
 
     tracing::info!(
         data_dir = %data_dir.display(),
@@ -103,7 +116,7 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         db_path,
         _log_guard: _guard,
         player: Some(player),
-        bodian: Arc::new(Mutex::new(None)),
+        bodian: bodian_slot,
     })
 }
 

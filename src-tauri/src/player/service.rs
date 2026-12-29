@@ -28,6 +28,7 @@ use lyrion_core::{
 use lyrion_db::Db;
 use tauri::{AppHandle, Emitter};
 
+use crate::player::online::OnlineResolver;
 use crate::player::queue::QueueModel;
 
 /// Command acknowledgement timeout (mirrors the AudioEngine 5 s ack).
@@ -589,7 +590,12 @@ pub struct PlayerService {
 impl PlayerService {
     /// Start the engine and the PlayerService event loop. The engine control
     /// thread and the player loop thread are distinct and isolated.
-    pub fn start(app: AppHandle, db: Arc<Db>, options: EngineOptions) -> ApiResult<Self> {
+    pub fn start(
+        app: AppHandle,
+        db: Arc<Db>,
+        options: EngineOptions,
+        online: Option<Arc<dyn OnlineResolver>>,
+    ) -> ApiResult<Self> {
         let engine = AudioEngine::start(options).map_err(|e| e.to_api_error())?;
         let engine_handle = engine.handle();
         let engine_events = engine.events();
@@ -602,6 +608,7 @@ impl PlayerService {
             Some(engine),
             db,
             sink,
+            online,
         )
     }
 
@@ -611,6 +618,7 @@ impl PlayerService {
         engine: Option<AudioEngine>,
         db: Arc<Db>,
         sink: Arc<dyn EventSink>,
+        online: Option<Arc<dyn OnlineResolver>>,
     ) -> ApiResult<Self> {
         let (cmd_tx, cmd_rx) = bounded::<PlayerCommand>(COMMAND_CHANNEL_CAPACITY);
         let (done_tx, loop_done) = bounded::<PlayerLoopExit>(1);
@@ -627,6 +635,7 @@ impl PlayerService {
                         engine_events,
                         cmd_rx,
                         db,
+                        online,
                         queue: QueueModel::empty(),
                         sink,
                         request_id: 0,
@@ -729,6 +738,7 @@ struct PlayerLoopState {
     engine_events: Receiver<AudioEvent>,
     cmd_rx: Receiver<PlayerCommand>,
     db: Arc<Db>,
+    online: Option<Arc<dyn OnlineResolver>>,
     queue: QueueModel,
     sink: Arc<dyn EventSink>,
     request_id: u64,
@@ -1336,27 +1346,31 @@ impl PlayerLoopState {
         }
 
         // Resolve everything before mutating the queue so validation failures
-        // leave the existing queue and playback untouched.
+        // leave the existing queue and playback untouched. Online tracks only
+        // fetch metadata here; the audio file is resolved for the start track
+        // below (not for every queued item).
         let mut summaries = Vec::with_capacity(track_ids.len());
-        let mut paths = Vec::with_capacity(track_ids.len());
         for track_id in &track_ids {
-            match self.resolve_track(track_id) {
-                Ok((summary, path)) => {
-                    summaries.push(summary);
-                    paths.push(path);
-                }
+            match self.resolve_summary(track_id) {
+                Ok(summary) => summaries.push(summary),
                 Err(error) => {
                     self.drain_engine_events();
                     return Err(error);
                 }
             }
         }
+        let file_path = match self.resolve_track(&track_ids[start]) {
+            Ok((_, path)) => path,
+            Err(error) => {
+                self.drain_engine_events();
+                return Err(error);
+            }
+        };
 
         let request_id = self.next_request_id();
         self.queue.set_items(summaries, context);
         self.queue.set_current(start as u32);
         let track_id = track_ids[start].clone();
-        let file_path = paths[start].clone();
         let result = self
             .engine
             .load(
@@ -1375,8 +1389,14 @@ impl PlayerLoopState {
     }
 
     /// Resolve a track id to its summary and file path via the DB, validating
-    /// that it exists and is playable.
+    /// that it exists and is playable. Online tracks (`online:<provider>:<id>`)
+    /// resolve through the optional `OnlineResolver` (metadata + cached audio).
     fn resolve_track(&self, track_id: &str) -> ApiResult<(TrackSummary, PathBuf)> {
+        if let Some(online) = &self.online {
+            if online.handles(track_id) {
+                return online.resolve_track(track_id);
+            }
+        }
         let detail = self
             .db
             .get_track_detail(track_id)?
@@ -1392,6 +1412,18 @@ impl PlayerLoopState {
         let file_path = file_path
             .ok_or_else(|| ApiError::not_found(format!("track has no file path: {track_id}")))?;
         Ok((summary, PathBuf::from(file_path)))
+    }
+
+    /// Resolve a track id to its summary without requiring the audio file
+    /// (used by `set_queue` to build the queue snapshot; online tracks avoid a
+    /// download here and only fetch metadata).
+    fn resolve_summary(&self, track_id: &str) -> ApiResult<TrackSummary> {
+        if let Some(online) = &self.online {
+            if online.handles(track_id) {
+                return online.resolve_summary(track_id);
+            }
+        }
+        self.resolve_track(track_id).map(|(summary, _)| summary)
     }
 
     /// Update the queue for a `player_load`: if the track is in the current
@@ -1885,7 +1917,7 @@ mod tests {
         let engine_ctrl: Arc<dyn EngineControl> = engine.clone();
         let sink_ctrl: Arc<dyn EventSink> = sink.clone();
         let service =
-            PlayerService::start_inner(engine_ctrl, events_rx, None, db, sink_ctrl).unwrap();
+            PlayerService::start_inner(engine_ctrl, events_rx, None, db, sink_ctrl, None).unwrap();
         let handle = service.handle();
         (service, handle, engine, sink)
     }
@@ -4571,5 +4603,84 @@ mod tests {
         assert_eq!(rig.sink.snapshot(), before_events);
 
         rig.shutdown();
+    }
+
+    struct FakeOnlineResolver;
+
+    impl OnlineResolver for FakeOnlineResolver {
+        fn handles(&self, track_id: &str) -> bool {
+            track_id.starts_with("online:test:")
+        }
+        fn resolve_summary(&self, track_id: &str) -> ApiResult<TrackSummary> {
+            Ok(TrackSummary {
+                id: track_id.to_string(),
+                provider_id: Some("test".into()),
+                title: "Online Song".into(),
+                artist_display: "Online Artist".into(),
+                artists: vec!["Online Artist".into()],
+                album_id: None,
+                album_title: None,
+                track_no: None,
+                disc_no: None,
+                duration_ms: Some(1000),
+                year: None,
+                format: Some("mp3".into()),
+                cover_key: None,
+                availability: TrackAvailability::Playable,
+                availability_reason: None,
+                is_local: false,
+            })
+        }
+        fn resolve_track(&self, track_id: &str) -> ApiResult<(TrackSummary, PathBuf)> {
+            Ok((
+                self.resolve_summary(track_id)?,
+                PathBuf::from("C:/cache/online.mp3"),
+            ))
+        }
+    }
+
+    #[test]
+    fn online_track_ids_resolve_through_online_resolver() {
+        let db = test_db_with_tracks(&["a"]);
+        let (events_tx, events_rx) = bounded::<AudioEvent>(256);
+        let engine = FakeEngine::new(events_tx, None);
+        let sink = Arc::new(RecordingSink::default());
+        let engine_ctrl: Arc<dyn EngineControl> = engine.clone();
+        let sink_ctrl: Arc<dyn EventSink> = sink.clone();
+        let service = PlayerService::start_inner(
+            engine_ctrl,
+            events_rx,
+            None,
+            db,
+            sink_ctrl,
+            Some(Arc::new(FakeOnlineResolver)),
+        )
+        .unwrap();
+        let handle = service.handle();
+
+        let view = handle
+            .set_queue(&["online:test:42".to_string()], None, Some(0), false)
+            .unwrap();
+        assert_eq!(view.queue.items.len(), 1);
+        assert_eq!(view.queue.items[0].id, "online:test:42");
+        assert!(!view.queue.items[0].is_local);
+        assert_eq!(view.playback.track_id.as_deref(), Some("online:test:42"));
+
+        // Mixed local + online queue keeps both kinds of ids.
+        let view = handle
+            .set_queue(
+                &["a".to_string(), "online:test:43".to_string()],
+                None,
+                Some(1),
+                false,
+            )
+            .unwrap();
+        assert_eq!(view.queue.items.len(), 2);
+        assert_eq!(view.playback.track_id.as_deref(), Some("online:test:43"));
+
+        let loaded = handle.load("online:test:44", 0, false).unwrap();
+        assert_eq!(loaded.track_id.as_deref(), Some("online:test:44"));
+
+        service.shutdown();
     }
 }

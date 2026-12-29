@@ -5,7 +5,9 @@
 //! translates commands into engine commands, and converts engine events into
 //! `player:*` Tauri events.
 
+pub mod online;
 pub mod queue;
 pub mod service;
 
+pub use online::{BodianOnlineResolver, OnlineResolver};
 pub use service::{PlayerService, PlayerServiceHandle};

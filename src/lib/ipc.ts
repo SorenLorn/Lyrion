@@ -16,6 +16,12 @@ import type {
   ArtistDetail,
   ArtistQuery,
   ArtistSummary,
+  BodianAudioSource,
+  BodianCollection,
+  BodianLoginState,
+  BodianPage,
+  BodianSong,
+  BodianUser,
   BootstrapData,
   DiagnosticsData,
   HistoryEntry,
@@ -118,6 +124,26 @@ export interface IpcBridge {
   libraryGetHistory(query?: PageQuery): Promise<Page<HistoryEntry>>;
   lyricsParse(content: string, format: LyricsFormat): Promise<LyricsTimeline>;
   providersList(): Promise<ProviderInfo[]>;
+  bodianLoginQrKey(): Promise<string>;
+  bodianLoginQrUrl(key: string): Promise<string>;
+  bodianLoginQrCheck(key: string): Promise<BodianLoginState>;
+  bodianLoginQrCancel(key: string): Promise<void>;
+  bodianLoginStatus(): Promise<BodianUser | null>;
+  bodianLogout(): Promise<void>;
+  bodianUserPlaylists(limit?: number, offset?: number): Promise<BodianPage<BodianCollection>>;
+  bodianPlaylistTracks(
+    id: string,
+    source?: number,
+    limit?: number,
+    offset?: number,
+  ): Promise<BodianPage<BodianSong>>;
+  bodianSongDetail(id: string): Promise<BodianSong>;
+  bodianSearch(query: string, limit?: number, offset?: number): Promise<BodianPage<BodianSong>>;
+  bodianAudioSource(
+    musicId: string,
+    freeSign?: string,
+    quality?: string,
+  ): Promise<BodianAudioSource>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
   playerLoad(
@@ -207,6 +233,37 @@ function realBridge(): IpcBridge {
     lyricsParse: (content, format) =>
       invoke<LyricsTimeline>("lyrics_parse", { content, format }),
     providersList: () => invoke<ProviderInfo[]>("providers_list"),
+    bodianLoginQrKey: () => invoke<string>("bodian_login_qr_key"),
+    bodianLoginQrUrl: (key) => invoke<string>("bodian_login_qr_url", { key }),
+    bodianLoginQrCheck: (key) => invoke<BodianLoginState>("bodian_login_qr_check", { key }),
+    bodianLoginQrCancel: (key) => invoke<void>("bodian_login_qr_cancel", { key }),
+    bodianLoginStatus: () => invoke<BodianUser | null>("bodian_login_status"),
+    bodianLogout: () => invoke<void>("bodian_logout"),
+    bodianUserPlaylists: (limit, offset) =>
+      invoke<BodianPage<BodianCollection>>("bodian_user_playlists", {
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    bodianPlaylistTracks: (id, source, limit, offset) =>
+      invoke<BodianPage<BodianSong>>("bodian_playlist_tracks", {
+        id,
+        source: source ?? null,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    bodianSongDetail: (id) => invoke<BodianSong>("bodian_song_detail", { id }),
+    bodianSearch: (query, limit, offset) =>
+      invoke<BodianPage<BodianSong>>("bodian_search", {
+        query,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    bodianAudioSource: (musicId, freeSign, quality) =>
+      invoke<BodianAudioSource>("bodian_audio_source", {
+        musicId,
+        freeSign: freeSign ?? null,
+        quality: quality ?? null,
+      }),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
     playerGetQueue: () => invoke<QueueSnapshot>("player_get_queue"),
     playerLoad: (trackId, startMs, autoplay) =>
@@ -375,6 +432,19 @@ export const ipc: IpcBridge = {
   libraryGetHistory: (query) => currentBridge().libraryGetHistory(query),
   lyricsParse: (content, format) => currentBridge().lyricsParse(content, format),
   providersList: () => currentBridge().providersList(),
+  bodianLoginQrKey: () => currentBridge().bodianLoginQrKey(),
+  bodianLoginQrUrl: (key) => currentBridge().bodianLoginQrUrl(key),
+  bodianLoginQrCheck: (key) => currentBridge().bodianLoginQrCheck(key),
+  bodianLoginQrCancel: (key) => currentBridge().bodianLoginQrCancel(key),
+  bodianLoginStatus: () => currentBridge().bodianLoginStatus(),
+  bodianLogout: () => currentBridge().bodianLogout(),
+  bodianUserPlaylists: (limit, offset) => currentBridge().bodianUserPlaylists(limit, offset),
+  bodianPlaylistTracks: (id, source, limit, offset) =>
+    currentBridge().bodianPlaylistTracks(id, source, limit, offset),
+  bodianSongDetail: (id) => currentBridge().bodianSongDetail(id),
+  bodianSearch: (query, limit, offset) => currentBridge().bodianSearch(query, limit, offset),
+  bodianAudioSource: (musicId, freeSign, quality) =>
+    currentBridge().bodianAudioSource(musicId, freeSign, quality),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),
   playerLoad: (trackId, startMs, autoplay) =>

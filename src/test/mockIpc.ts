@@ -258,6 +258,50 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       calls.push("providers_list");
       return Promise.resolve(state.providers);
     },
+    bodianLoginQrKey: () => {
+      calls.push("bodian_login_qr_key");
+      return Promise.resolve("mock-qr-key");
+    },
+    bodianLoginQrUrl: (key: string) => {
+      calls.push("bodian_login_qr_url");
+      return Promise.resolve(`https://bodian-oia.kuwo.cn/bodian/download.html?pageName=login_pc&pt=3&id=${encodeURIComponent(key)}`);
+    },
+    bodianLoginQrCheck: () => {
+      calls.push("bodian_login_qr_check");
+      return Promise.resolve({ state: "waiting" as const });
+    },
+    bodianLoginQrCancel: () => {
+      calls.push("bodian_login_qr_cancel");
+      return Promise.resolve();
+    },
+    bodianLoginStatus: () => {
+      calls.push("bodian_login_status");
+      return Promise.resolve(null);
+    },
+    bodianLogout: () => {
+      calls.push("bodian_logout");
+      return Promise.resolve();
+    },
+    bodianUserPlaylists: () => {
+      calls.push("bodian_user_playlists");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    bodianPlaylistTracks: () => {
+      calls.push("bodian_playlist_tracks");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    bodianSongDetail: (id: string) => {
+      calls.push("bodian_song_detail");
+      return Promise.resolve({ id, title: "Mock Song", artists: [] });
+    },
+    bodianSearch: () => {
+      calls.push("bodian_search");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    bodianAudioSource: (musicId: string) => {
+      calls.push("bodian_audio_source");
+      return Promise.resolve({ url: `https://example.invalid/${musicId}.mp3`, quality: "high" });
+    },
     playerGetState: () => {
       calls.push("player_get_state");
       return Promise.resolve(playerView());

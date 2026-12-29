@@ -479,3 +479,61 @@ export interface LyricsTimeline {
 
 /** Lyrics parse format: `lrc` (timed) or `plain` (untimelined). */
 export type LyricsFormat = "lrc" | "plain";
+
+/** Bodian online provider DTOs (mirror `lyrion-providers::bodian`). */
+export interface BodianNamedRef {
+  id: string;
+  name: string;
+  ref?: boolean;
+}
+
+export interface BodianAlbumRef extends BodianNamedRef {
+  coverUrl?: string;
+}
+
+export interface BodianSong {
+  id: string;
+  title: string;
+  artists: BodianNamedRef[];
+  album?: BodianAlbumRef;
+  durationMs?: number;
+  coverUrl?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface BodianCollection {
+  id: string;
+  type: string;
+  name: string;
+  coverUrl?: string;
+  description?: string;
+  trackCount?: number;
+  isOwned?: boolean;
+  isLiked?: boolean;
+  data?: Record<string, unknown>;
+}
+
+export interface BodianPage<T> {
+  items: T[];
+  total?: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+export interface BodianUser {
+  id: string;
+  nickname: string;
+  avatarUrl?: string;
+}
+
+export interface BodianLoginState {
+  state: "waiting" | "scanned" | "confirmed" | "expired";
+  message?: string;
+}
+
+export interface BodianAudioSource {
+  url: string;
+  quality: string;
+  preview?: boolean;
+  clipStartMs?: number;
+}

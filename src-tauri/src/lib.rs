@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod player;
 mod scan;
@@ -36,6 +36,7 @@ pub struct AppState {
     db_path: PathBuf,
     _log_guard: WorkerGuard,
     player: Option<PlayerService>,
+    bodian: Arc<Mutex<Option<lyrion_providers::BodianClient>>>,
 }
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -102,6 +103,7 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         db_path,
         _log_guard: _guard,
         player: Some(player),
+        bodian: Arc::new(Mutex::new(None)),
     })
 }
 
@@ -447,6 +449,211 @@ async fn lyrics_parse(content: String, format: String) -> ApiResult<lyrion_lyric
 async fn providers_list(state: State<'_, AppState>) -> ApiResult<Vec<ProviderInfo>> {
     let db = Arc::clone(&state.db);
     run_blocking(move || db.list_provider_infos()).await
+}
+
+fn bodian_device_id(data_dir: &Path) -> String {
+    let file = data_dir.join("bodian_device_id.txt");
+    if let Ok(existing) = fs::read_to_string(&file) {
+        let trimmed = existing.trim().to_string();
+        if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let seed = format!("lyrion-bodian:{}", uuid::Uuid::new_v4());
+    let id = lyrion_providers::derive_device_id(&seed);
+    let _ = fs::write(&file, &id);
+    id
+}
+
+fn bodian_slot(state: &AppState) -> Arc<Mutex<Option<lyrion_providers::BodianClient>>> {
+    Arc::clone(&state.bodian)
+}
+
+fn bodian_data_dir(state: &AppState) -> PathBuf {
+    state
+        .log_dir
+        .parent()
+        .unwrap_or(&state.log_dir)
+        .to_path_buf()
+}
+
+/// Run `f` against the lazily-created Bodian client inside `run_blocking`.
+fn run_bodian<T, F>(
+    slot: Arc<Mutex<Option<lyrion_providers::BodianClient>>>,
+    device_id: String,
+    f: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut lyrion_providers::BodianClient) -> ApiResult<T> + Send + 'static,
+{
+    let mut guard = slot
+        .lock()
+        .map_err(|_| ApiError::internal("bodian state lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(lyrion_providers::BodianClient::new(device_id)?);
+    }
+    let client = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("bodian client not initialized"))?;
+    f(client)
+}
+
+#[tauri::command]
+async fn bodian_login_qr_key(state: State<'_, AppState>) -> ApiResult<String> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || run_bodian(slot, device_id, |client| client.login_qr_key())).await
+}
+
+#[tauri::command]
+async fn bodian_login_qr_url(key: String) -> ApiResult<String> {
+    run_blocking(move || Ok(lyrion_providers::BodianClient::login_qr_url(&key))).await
+}
+
+#[tauri::command]
+async fn bodian_login_qr_check(
+    state: State<'_, AppState>,
+    key: String,
+) -> ApiResult<lyrion_providers::BodianLoginState> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || run_bodian(slot, device_id, move |client| client.login_qr_check(&key)))
+        .await
+}
+
+#[tauri::command]
+async fn bodian_login_qr_cancel(state: State<'_, AppState>, key: String) -> ApiResult<()> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || {
+        run_bodian(slot, device_id, move |client| {
+            client.login_qr_cancel(&key);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bodian_login_status(
+    state: State<'_, AppState>,
+) -> ApiResult<Option<lyrion_providers::BodianUser>> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || run_bodian(slot, device_id, |client| Ok(client.login_status()))).await
+}
+
+#[tauri::command]
+async fn bodian_logout(state: State<'_, AppState>) -> ApiResult<()> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || {
+        run_bodian(slot, device_id, |client| {
+            client.logout();
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bodian_user_playlists(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::BodianPage<lyrion_providers::BodianCollection>> {
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_bodian(slot, device_id, move |client| {
+            client.user_playlists(limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bodian_playlist_tracks(
+    state: State<'_, AppState>,
+    id: String,
+    source: Option<i64>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::BodianPage<lyrion_providers::BodianSong>> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    let source = source.unwrap_or(4);
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_bodian(slot, device_id, move |client| {
+            client.playlist_tracks(&id, source, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bodian_song_detail(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::BodianSong> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || run_bodian(slot, device_id, move |client| client.song_detail(&id))).await
+}
+
+#[tauri::command]
+async fn bodian_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::BodianPage<lyrion_providers::BodianSong>> {
+    if query.trim().is_empty() {
+        return Err(ApiError::validation("query must not be empty"));
+    }
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_bodian(slot, device_id, move |client| {
+            client.search(&query, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn bodian_audio_source(
+    state: State<'_, AppState>,
+    music_id: String,
+    free_sign: Option<String>,
+    quality: Option<String>,
+) -> ApiResult<lyrion_providers::BodianAudioSource> {
+    if music_id.trim().is_empty() {
+        return Err(ApiError::validation("musicId must not be empty"));
+    }
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    let free_sign = free_sign.unwrap_or_default();
+    let quality = quality.unwrap_or_else(|| "high".to_string());
+    run_blocking(move || {
+        run_bodian(slot, device_id, move |client| {
+            client.audio_source(&music_id, &free_sign, &quality)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -795,6 +1002,17 @@ pub fn run() {
             library_get_playlist_tracks,
             library_get_history,
             lyrics_parse,
+            bodian_login_qr_key,
+            bodian_login_qr_url,
+            bodian_login_qr_check,
+            bodian_login_qr_cancel,
+            bodian_login_status,
+            bodian_logout,
+            bodian_user_playlists,
+            bodian_playlist_tracks,
+            bodian_song_detail,
+            bodian_search,
+            bodian_audio_source,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -1028,7 +1246,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 42, "expected 42 Tauri commands");
+        assert_eq!(bodies.len(), 53, "expected 53 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",

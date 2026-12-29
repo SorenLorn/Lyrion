@@ -13,6 +13,8 @@ import { installSongNoteTagCommands } from './components/command-palette/songNot
 import { isModsBridgeAvailable } from './mods/ipc';
 import { FOLIUM_SHARED_LIMITS } from './mods/folium/shared';
 import { registerWebSources } from './services/onlineMusic/web';
+import { registerBodianSource } from './services/onlineMusic/web/bodian';
+import { isTauriRuntime } from '../../src/adapters/lyrion/runtime';
 import { startExternalWebSources } from './services/onlineMusic/web/externalWebSources';
 import { noteFoliumFirstScreenMounted, startFoliumForMainWindow } from './mods/runtime/mainWindowStart';
 import { installLyricFallbackPolicy } from './services/lyricFallback/policy';
@@ -111,6 +113,11 @@ if (isMainApp) installLibrarySuiteChromeCommands();
 // The web build has no mod runtime: its three platforms are registered here, in every window, before
 // anything renders (Folium 2.0 plan §8, services/onlineMusic/web/). The desktop gets them from their source mods.
 if (!isModsBridgeAvailable()) registerWebSources();
+// Lyrion Tauri mode: the Bodian source is backed by the Rust online provider
+// (`lyrion-providers::bodian`) through the single IPC boundary rather than the
+// Electron mod runtime. Register only when a Tauri webview is present so the
+// plain web build keeps its upstream behaviour.
+if (isTauriRuntime()) registerBodianSource();
 // Then the external web sources the deployer configured (services/onlineMusic/web/externalWebSources.ts): they
 // register once their modules arrive, and the first screen waits for them as long as the desktop's waits for its
 // source mods.

@@ -14,3 +14,8 @@ walkdir.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 symphonia.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
+md-5.workspace = true
+keyring.workspace = true

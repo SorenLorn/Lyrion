@@ -182,10 +182,23 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
   },
   {
     id: "online.providers",
-    status: "unsupported",
-    lyrionInterfaces: ["providers_list"],
-    foliaArea: "Online music / Navidrome / online lyrics / AI",
-    notes: "Lyrion currently implements the local provider only; Navidrome and online providers are deferred by product scope (see docs/FINAL_PRODUCT_COMPLETENESS_DECISIONS.md).",
+    status: "supported",
+    lyrionInterfaces: [
+      "providers_list",
+      "bodian_login_qr_key",
+      "bodian_login_qr_url",
+      "bodian_login_qr_check",
+      "bodian_login_qr_cancel",
+      "bodian_login_status",
+      "bodian_logout",
+      "bodian_user_playlists",
+      "bodian_playlist_tracks",
+      "bodian_song_detail",
+      "bodian_search",
+      "bodian_audio_source",
+    ],
+    foliaArea: "Online music / QR login / playlists",
+    notes: "A-direction online provider: Bodian (波点) QR login, account playlists, playlist tracks, search, song detail and audio source lookup are implemented in Rust (`lyrion-providers::bodian`) with session persistence via OS keyring. Folia's `bodian` source is registered in Tauri mode via `registerBodianSource` and calls the Rust IPC commands. Other platforms (KuGou/QQ/NetEase etc.) remain deferred by product scope.",
   },
 ];
 

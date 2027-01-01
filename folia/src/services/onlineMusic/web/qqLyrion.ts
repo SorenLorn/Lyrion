@@ -12,9 +12,10 @@
  * The song id is the QQ song mid; the vkey filename's second segment
  * (`file.media_mid`) travels in `data.mediaMid` so `playback.audio@1` can ask
  * Rust for the right URL. Scope: auth@1, library@1, catalog@1, songs@1,
- * playback.audio@1, search@1.
+ * playback.audio@1, search@1, lyrics@1.
  */
 import { createQqAdapter, type QqAdapter } from '../../../../../src/adapters/lyrion/qqAdapter';
+import { onlineCoverProxyUrl } from '../../../../../src/adapters/lyrion/coverProxy';
 import { ipc } from '../../../../../src/lib/ipc';
 import type { QqCollection, QqSong } from '../../../../../src/lib/types';
 import type {
@@ -36,7 +37,7 @@ const manifest = {
         {
             id: SOURCE_ID,
             name: 'QQ音乐',
-            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'playback.audio@1'],
+            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'lyrics@1', 'playback.audio@1'],
         },
     ],
 };
@@ -46,39 +47,46 @@ const locales = {
     en: { login: { title: 'QQ Music', note: 'Scan the QR code with the QQ or QQ Music app to sign in' } },
 };
 
-const toSourceSong = (song: QqSong): FoliumSourceSong => ({
-    id: song.id,
-    title: song.title,
-    artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
-    ...(song.album
-        ? {
-              album: {
-                  id: song.album.id,
-                  name: song.album.name,
-                  ...(song.album.coverUrl ? { coverUrl: song.album.coverUrl } : {}),
-              },
-          }
-        : {}),
-    ...(song.durationMs ? { durationMs: song.durationMs } : {}),
-    ...(song.coverUrl ? { coverUrl: song.coverUrl } : {}),
-    lyricIds: { qq: song.id },
-    data: {
-        songmid: song.id,
-        mediaMid: song.mediaMid ?? '',
-        ...(song.data ?? {}),
-    } as never,
-});
+const toSourceSong = (song: QqSong): FoliumSourceSong => {
+    const albumCover = onlineCoverProxyUrl(song.album?.coverUrl);
+    const coverUrl = onlineCoverProxyUrl(song.coverUrl);
+    return {
+        id: song.id,
+        title: song.title,
+        artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
+        ...(song.album
+            ? {
+                  album: {
+                      id: song.album.id,
+                      name: song.album.name,
+                      ...(albumCover ? { coverUrl: albumCover } : {}),
+                  },
+              }
+            : {}),
+        ...(song.durationMs ? { durationMs: song.durationMs } : {}),
+        ...(coverUrl ? { coverUrl } : {}),
+        lyricIds: { qq: song.id },
+        data: {
+            songmid: song.id,
+            mediaMid: song.mediaMid ?? '',
+            ...(song.data ?? {}),
+        } as never,
+    };
+};
 
-const toSourceCollection = (collection: QqCollection) => ({
-    id: collection.id,
-    type: collection.kind || 'playlist',
-    name: collection.name,
-    ...(collection.coverUrl ? { coverUrl: collection.coverUrl } : {}),
-    ...(collection.description ? { description: collection.description } : {}),
-    ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
-    ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
-    ...(collection.data ? { data: collection.data as never } : {}),
-});
+const toSourceCollection = (collection: QqCollection) => {
+    const coverUrl = onlineCoverProxyUrl(collection.coverUrl);
+    return {
+        id: collection.id,
+        type: collection.kind || 'playlist',
+        name: collection.name,
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(collection.description ? { description: collection.description } : {}),
+        ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
+        ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
+        ...(collection.data ? { data: collection.data as never } : {}),
+    };
+};
 
 const toSourcePage = <T, U>(page: { items: T[]; total?: number; hasMore: boolean; nextOffset: number }, map: (item: T) => U): FoliumSourcePage<U> => ({
     items: page.items.map(map),
@@ -97,9 +105,9 @@ export const createQqSource = (adapter: QqAdapter): FoliumSourceDef => ({
             getLoginTexts: () => ({ title: 'QQ音乐', note: '使用 QQ 或 QQ音乐 App 扫描二维码登录' }),
             getLoginStatus: async (): Promise<FoliumSourceUser | null> => {
                 const user = await adapter.loginStatus();
-                return user
-                    ? { id: user.id, nickname: user.nickname, ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}) }
-                    : null;
+                if (!user) return null;
+                const avatarUrl = onlineCoverProxyUrl(user.avatarUrl);
+                return { id: user.id, nickname: user.nickname, ...(avatarUrl ? { avatarUrl } : {}) };
             },
             logout: () => adapter.logout(),
             startLogin: () => adapter.loginQrKey(),
@@ -119,6 +127,28 @@ export const createQqSource = (adapter: QqAdapter): FoliumSourceDef => ({
             async getSong(id: string) {
                 const song = await adapter.songDetail(id);
                 return toSourceSong(song);
+            },
+        },
+        'lyrics@1': {
+            access: 'anonymous',
+            async getLyrics(song) {
+                try {
+                    const lyric = await adapter.lyric(song.id);
+                    if (!lyric.text) return null;
+                    const track = {
+                        format: (lyric.format === 'qrc' ? 'qrc' : 'lrc') as 'qrc' | 'lrc',
+                        text: lyric.text,
+                        ...(lyric.translationText
+                            ? { translationText: lyric.translationText, translationFormat: 'lrc' as const }
+                            : {}),
+                        ...(lyric.romanizationText
+                            ? { romanizationText: lyric.romanizationText, romanizationFormat: 'lrc' as const }
+                            : {}),
+                    };
+                    return lyric.format === 'qrc' ? { wordByWord: track } : { main: track };
+                } catch {
+                    return null;
+                }
             },
         },
         'search@1': {

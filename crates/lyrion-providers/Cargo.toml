@@ -25,3 +25,4 @@ aes.workspace = true
 num-bigint.workspace = true
 rsa.workspace = true
 qrcode = { version = "0.14.1", default-features = false }
+flate2 = "1.1"

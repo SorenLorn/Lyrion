@@ -229,10 +229,14 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
       "qq_song_detail",
       "qq_search",
       "qq_audio_source",
+      "bodian_lyric",
+      "kugou_lyric",
+      "netease_lyric",
+      "qq_lyric",
     ],
     foliaArea: "Online music / QR login / playlists",
     notes:
-      "A-direction online providers: Bodian (波点), KuGou (酷狗), NetEase Cloud (网易云音乐) and QQ Music (QQ 音乐) QR login, account playlists, playlist tracks, search, song detail, audio source lookup and online playback (`online:bodian:<mediaId>`, `online:kugou:<albumAudioId>|<hash>`, `online:netease:<songId>`, `online:qq:<songmid>`) are implemented in Rust (`lyrion-providers::bodian`, `lyrion-providers::kugou`, `lyrion-providers::netease`, `lyrion-providers::qq`) with session persistence via OS keyring. Folia's `bodian`, `kugou`, `netease` and `qq` sources are registered in Tauri mode via `registerBodianSource`, `registerKugouSource`, `registerNeteaseSource` and `registerQqSource` and call the Rust IPC commands.",
+      "A-direction online providers: Bodian (波点), KuGou (酷狗), NetEase Cloud (网易云音乐) and QQ Music (QQ 音乐) QR login, account playlists, playlist tracks, search, song detail, audio source lookup and online playback (`online:bodian:<mediaId>`, `online:kugou:<albumAudioId>|<hash>`, `online:netease:<songId>`, `online:qq:<songmid>`) are implemented in Rust (`lyrion-providers::bodian`, `lyrion-providers::kugou`, `lyrion-providers::netease`, `lyrion-providers::qq`) with session persistence via OS keyring. Folia's `bodian`, `kugou`, `netease` and `qq` sources are registered in Tauri mode via `registerBodianSource`, `registerKugouSource`, `registerNeteaseSource` and `registerQqSource` and call the Rust IPC commands. All four sources expose `lyrics@1` backed by the `*_lyric` commands (Bodian LRC/AWLRC, KuGou KRC/LRC, NetEase LRC + translation/romanization, QQ QRC/LRC), and downloaded online audio caches are pruned by size (512 MiB per provider, oldest files evicted first).",
   },
 ];
 

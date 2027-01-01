@@ -65,6 +65,16 @@ describe("netease adapter", () => {
     expect(received).toEqual({ id: "492833245", quality: "lossless" });
   });
 
+  it("fetches lyrics and validates the id", async () => {
+    const mock = makeMockIpc();
+    const adapter = createNeteaseAdapter(mock);
+    await expect(adapter.lyric("186016")).resolves.toMatchObject({
+      mainText: expect.stringContaining("186016"),
+    });
+    expect(mock.calls).toContain("netease_lyric");
+    await expect(adapter.lyric("")).rejects.toMatchObject({ code: "VALIDATION" });
+  });
+
   it("normalizes rejected IPC errors", async () => {
     const mock = makeMockIpc();
     mock.neteaseAudioSource = () =>

@@ -316,6 +316,14 @@ pub struct KugouAudioSource {
     pub preview: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KugouLyric {
+    /// `krc` (word-timed, encrypted payload decoded) or `lrc` (plain lines).
+    pub format: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone)]
 struct QrSession {
     key: String,
@@ -1172,6 +1180,182 @@ impl KugouClient {
         })
     }
 
+    /// Fetch lyrics by file hash (`search_lyric` + `lyric` in KuGouMusicApi).
+    /// `keyword` should be the song title (or `artist - title`); the
+    /// upstream `/v1/search` endpoint answers 404 for an empty keyword.
+    pub fn lyric(
+        &self,
+        hash: &str,
+        album_audio_id: &str,
+        duration_ms: i64,
+        keyword: &str,
+    ) -> ApiResult<KugouLyric> {
+        let hash = hash.trim().to_ascii_uppercase();
+        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(ApiError::validation("kugou lyric hash is invalid"));
+        }
+        let mut search_params = BTreeMap::new();
+        let album_id = album_audio_id.trim();
+        search_params.insert(
+            "album_audio_id".to_string(),
+            if album_id.is_empty() {
+                "0".to_string()
+            } else {
+                album_id.to_string()
+            },
+        );
+        search_params.insert("appid".to_string(), APPID.to_string());
+        search_params.insert("clientver".to_string(), CLIENTVER.to_string());
+        search_params.insert("duration".to_string(), duration_ms.max(0).to_string());
+        search_params.insert("hash".to_string(), hash);
+        search_params.insert("keyword".to_string(), keyword.trim().to_string());
+        search_params.insert("lrctxt".to_string(), "1".to_string());
+        search_params.insert("man".to_string(), "no".to_string());
+        let search_signature = signature_android_params(&search_params, "");
+        search_params.insert("signature".to_string(), search_signature);
+        let search_url = format!("https://lyrics.kugou.com/v1/search?{}", qs(&search_params));
+        let response = self
+            .http
+            .get(&search_url)
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .map_err(|e| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    format!("kugou lyric search: {e}"),
+                )
+            })?;
+        let status = response.status();
+        let text = response.text().map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric search body: {e}"),
+            )
+        })?;
+        if !status.is_success() {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric search HTTP {}", status.as_u16()),
+            ));
+        }
+        if text.len() > MAX_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                "kugou lyric search exceeded size limit",
+            ));
+        }
+        let search_json: Value = serde_json::from_str(&text).map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric search json: {e}"),
+            )
+        })?;
+        let candidate = search_json
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, "kugou lyric not found"))?;
+        let candidate_id = value_text(candidate.get("id"));
+        let access_key = value_text(candidate.get("accesskey"));
+        if candidate_id.is_empty() || access_key.is_empty() {
+            return Err(ApiError::new(
+                ApiErrorCode::NotFound,
+                "kugou lyric candidate is incomplete",
+            ));
+        }
+        let mut download_params = BTreeMap::new();
+        download_params.insert("ver".to_string(), "1".to_string());
+        download_params.insert("client".to_string(), "android".to_string());
+        download_params.insert("id".to_string(), candidate_id);
+        download_params.insert("accesskey".to_string(), access_key);
+        download_params.insert("fmt".to_string(), "krc".to_string());
+        download_params.insert("charset".to_string(), "utf8".to_string());
+        let download_signature = signature_android_params(&download_params, "");
+        download_params.insert("signature".to_string(), download_signature);
+        let download_url = format!("https://lyrics.kugou.com/download?{}", qs(&download_params));
+        let response = self
+            .http
+            .get(&download_url)
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .map_err(|e| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    format!("kugou lyric download: {e}"),
+                )
+            })?;
+        let status = response.status();
+        let text = response.text().map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric download body: {e}"),
+            )
+        })?;
+        if !status.is_success() {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric download HTTP {}", status.as_u16()),
+            ));
+        }
+        if text.len() > MAX_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                "kugou lyric download exceeded size limit",
+            ));
+        }
+        let download_json: Value = serde_json::from_str(&text).map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou lyric download json: {e}"),
+            )
+        })?;
+        let content = value_text(download_json.get("content"));
+        if content.is_empty() {
+            return Err(ApiError::new(
+                ApiErrorCode::NotFound,
+                "kugou lyric content is missing",
+            ));
+        }
+        let content_type = download_json
+            .get("contenttype")
+            .and_then(value_i64)
+            .unwrap_or(0);
+        if content_type == 0 {
+            let text = decode_krc(&content)?;
+            if text.trim().is_empty() {
+                return Err(ApiError::new(
+                    ApiErrorCode::NotFound,
+                    "kugou krc lyric is empty",
+                ));
+            }
+            Ok(KugouLyric {
+                format: "krc".to_string(),
+                text,
+            })
+        } else {
+            use base64::Engine as _;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&content)
+                .map_err(|e| {
+                    ApiError::new(
+                        ApiErrorCode::ProviderNetwork,
+                        format!("kugou lrc base64: {e}"),
+                    )
+                })?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            if text.trim().is_empty() {
+                return Err(ApiError::new(
+                    ApiErrorCode::NotFound,
+                    "kugou lrc lyric is empty",
+                ));
+            }
+            Ok(KugouLyric {
+                format: "lrc".to_string(),
+                text,
+            })
+        }
+    }
+
     /// Download an audio URL to `dest` (atomic write via a temporary file).
     /// Refuses non-http(s) URLs and caps the download at 512 MiB.
     pub fn download_audio(&self, url: &str, dest: &std::path::Path) -> ApiResult<u64> {
@@ -1266,6 +1450,11 @@ impl KugouClient {
         if needs_download {
             self.download_audio(&audio.url, &dest)?;
         }
+        let _ = crate::cache::prune_cache_dir(
+            cache_dir,
+            crate::cache::DEFAULT_CACHE_LIMIT_BYTES,
+            Some(&dest),
+        );
         Ok((song, dest))
     }
 }
@@ -1298,6 +1487,47 @@ pub fn split_media_id(media_id: &str) -> ApiResult<(String, String)> {
 /// Combine the media id parts for a track id `online:kugou:<mediaId>`.
 pub fn join_media_id(album_audio_id: &str, hash: &str) -> String {
     format!("{album_audio_id}|{hash}")
+}
+
+const KRC_XOR_KEY: [u8; 16] = [
+    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+];
+
+fn decode_krc(content_b64: &str) -> ApiResult<String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(content_b64)
+        .map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("kugou krc base64: {e}"),
+            )
+        })?;
+    if raw.len() <= 4 {
+        return Err(ApiError::new(
+            ApiErrorCode::ProviderNetwork,
+            "kugou krc payload is empty",
+        ));
+    }
+    let mut bytes = raw[4..].to_vec();
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte ^= KRC_XOR_KEY[index % KRC_XOR_KEY.len()];
+    }
+    let mut decoder = flate2::read::ZlibDecoder::new(&bytes[..]);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|e| {
+        ApiError::new(
+            ApiErrorCode::ProviderNetwork,
+            format!("kugou krc inflate: {e}"),
+        )
+    })?;
+    String::from_utf8(out).map_err(|e| {
+        ApiError::new(
+            ApiErrorCode::ProviderNetwork,
+            format!("kugou krc utf8: {e}"),
+        )
+    })
 }
 
 fn is_http_url(value: &str) -> bool {
@@ -1609,6 +1839,24 @@ mod tests {
         assert!(content.contains("k%2B1%2F2"));
         let image = KugouClient::login_qr_url("k+1/2");
         assert!(image.starts_with("data:image/svg+xml;base64,"));
+    }
+
+    #[test]
+    fn decodes_kugou_krc_payload() {
+        use base64::Engine as _;
+        use std::io::Write as _;
+        let plain = "[ti:测试]\n[1000,500]hello\n";
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut payload = b"krc1".to_vec();
+        payload.extend_from_slice(&compressed);
+        for (index, byte) in payload[4..].iter_mut().enumerate() {
+            *byte ^= KRC_XOR_KEY[index % KRC_XOR_KEY.len()];
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        assert_eq!(decode_krc(&encoded).unwrap(), plain);
     }
 
     #[test]

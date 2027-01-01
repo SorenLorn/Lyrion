@@ -713,3 +713,32 @@ export interface QqAudioSource {
   quality: string;
   preview?: boolean;
 }
+
+/** Online provider lyric DTOs (mirror the `*_lyric` IPC commands). */
+export interface BodianLyric {
+  /** Line-timed LRC text (word-timing tags stripped). */
+  mainText: string;
+  /** Word-timed `awlrc` text when the source carries `<kuwo>` timing pairs. */
+  wordByWordText?: string;
+}
+
+export interface KugouLyric {
+  /** `krc` (word-timed, decoded) or `lrc` (plain lines). */
+  format: string;
+  text: string;
+}
+
+export interface NeteaseLyric {
+  mainText?: string;
+  translationText?: string;
+  romanizationText?: string;
+  pureMusic?: boolean;
+}
+
+export interface QqLyric {
+  /** `qrc` (word-timed) or `lrc` (line-timed). */
+  format: string;
+  text: string;
+  translationText?: string;
+  romanizationText?: string;
+}

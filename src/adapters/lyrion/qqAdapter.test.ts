@@ -73,6 +73,17 @@ describe("qq adapter", () => {
     });
   });
 
+  it("fetches lyrics and validates the songmid", async () => {
+    const mock = makeMockIpc();
+    const adapter = createQqAdapter(mock);
+    await expect(adapter.lyric("0039MnYb0qxYhV")).resolves.toMatchObject({
+      format: "lrc",
+      text: expect.stringContaining("0039MnYb0qxYhV"),
+    });
+    expect(mock.calls).toContain("qq_lyric");
+    await expect(adapter.lyric(" ")).rejects.toMatchObject({ code: "VALIDATION" });
+  });
+
   it("normalizes rejected IPC errors", async () => {
     const mock = makeMockIpc();
     mock.qqAudioSource = () =>

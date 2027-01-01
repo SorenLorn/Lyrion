@@ -7,6 +7,8 @@
 //! `lyrion_core::ProviderRepository` injected by the Host.
 
 pub mod bodian;
+pub mod cache;
+pub mod cover;
 pub mod kugou;
 pub mod local;
 pub mod netease;
@@ -19,20 +21,21 @@ pub use local::{
 
 pub use bodian::{
     derive_device_id, BodianAlbumRef, BodianAudioSource, BodianClient, BodianCollection,
-    BodianLoginState, BodianNamedRef, BodianPage, BodianSession, BodianSong, BodianUser,
+    BodianLoginState, BodianLyric, BodianNamedRef, BodianPage, BodianSession, BodianSong,
+    BodianUser,
 };
 
 pub use kugou::{
     join_media_id, split_media_id, KugouAlbumRef, KugouAudioSource, KugouClient, KugouCollection,
-    KugouLoginState, KugouNamedRef, KugouPage, KugouSession, KugouSong, KugouUser,
+    KugouLoginState, KugouLyric, KugouNamedRef, KugouPage, KugouSession, KugouSong, KugouUser,
 };
 
 pub use netease::{
     NeteaseAlbumRef, NeteaseAudioSource, NeteaseClient, NeteaseCollection, NeteaseLoginState,
-    NeteaseNamedRef, NeteasePage, NeteaseSession, NeteaseSong, NeteaseUser,
+    NeteaseLyric, NeteaseNamedRef, NeteasePage, NeteaseSession, NeteaseSong, NeteaseUser,
 };
 
 pub use qq::{
-    QqAlbumRef, QqAudioSource, QqClient, QqCollection, QqLoginState, QqNamedRef, QqPage, QqSession,
-    QqSong, QqUser,
+    QqAlbumRef, QqAudioSource, QqClient, QqCollection, QqLoginState, QqLyric, QqNamedRef, QqPage,
+    QqSession, QqSong, QqUser,
 };

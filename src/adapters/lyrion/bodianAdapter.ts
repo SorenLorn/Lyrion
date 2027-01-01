@@ -12,6 +12,7 @@ import type {
   BodianAudioSource,
   BodianCollection,
   BodianLoginState,
+  BodianLyric,
   BodianPage,
   BodianSong,
   BodianUser,
@@ -35,6 +36,7 @@ export interface BodianAdapter {
   songDetail(id: string): Promise<BodianSong>;
   search(query: string, limit?: number, offset?: number): Promise<BodianPage<BodianSong>>;
   audioSource(musicId: string, freeSign?: string, quality?: string): Promise<BodianAudioSource>;
+  lyric(id: string): Promise<BodianLyric>;
 }
 
 function requireNonEmpty(value: string, name: string): void {
@@ -83,6 +85,11 @@ export function createBodianAdapter(bridge: IpcBridge = ipc): BodianAdapter {
       call(() => {
         requireNonEmpty(musicId, "musicId");
         return bridge.bodianAudioSource(musicId, freeSign, quality);
+      }),
+    lyric: (id) =>
+      call(() => {
+        requireNonEmpty(id, "id");
+        return bridge.bodianLyric(id);
       }),
   };
 }

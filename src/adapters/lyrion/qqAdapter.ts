@@ -12,6 +12,7 @@ import type {
   QqAudioSource,
   QqCollection,
   QqLoginState,
+  QqLyric,
   QqPage,
   QqSong,
   QqUser,
@@ -29,6 +30,7 @@ export interface QqAdapter {
   songDetail(id: string): Promise<QqSong>;
   search(query: string, limit?: number, offset?: number): Promise<QqPage<QqSong>>;
   audioSource(songmid: string, mediaId?: string, quality?: string): Promise<QqAudioSource>;
+  lyric(songmid: string): Promise<QqLyric>;
 }
 
 function requireNonEmpty(value: string, name: string): void {
@@ -77,6 +79,11 @@ export function createQqAdapter(bridge: IpcBridge = ipc): QqAdapter {
       call(() => {
         requireNonEmpty(songmid, "songmid");
         return bridge.qqAudioSource(songmid, mediaId, quality);
+      }),
+    lyric: (songmid) =>
+      call(() => {
+        requireNonEmpty(songmid, "songmid");
+        return bridge.qqLyric(songmid);
       }),
   };
 }

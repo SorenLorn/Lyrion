@@ -2448,6 +2448,7 @@ dependencies = [
  "aes",
  "base64 0.22.1",
  "cbc",
+ "flate2",
  "keyring",
  "lofty",
  "lyrion-core",

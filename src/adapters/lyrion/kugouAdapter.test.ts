@@ -10,8 +10,8 @@ describe("kugou adapter", () => {
     const key = await adapter.loginQrKey();
     expect(typeof key).toBe("string");
     const url = await adapter.loginQrUrl(key);
-    expect(url).toContain("h5.kugou.com");
-    expect(url).toContain(encodeURIComponent(key));
+    expect(url).toContain("data:image/svg+xml;base64,");
+    expect(url.length).toBeGreaterThan(10);
     expect(mock.calls).toContain("kugou_login_qr_key");
     expect(mock.calls).toContain("kugou_login_qr_url");
   });
@@ -68,6 +68,27 @@ describe("kugou adapter", () => {
     const adapter = createKugouAdapter(mock);
     await adapter.audioSource("HASH001", "7778899", "lossless");
     expect(received).toEqual({ hash: "HASH001", albumAudioId: "7778899", quality: "lossless" });
+  });
+
+  it("fetches lyrics and validates the hash", async () => {
+    let received: { hash: string; albumAudioId?: string; durationMs?: number; keyword?: string } | null = null;
+    const mock = makeMockIpc();
+    mock.kugouLyric = (hash, albumAudioId, durationMs, keyword) => {
+      received = { hash, albumAudioId, durationMs, keyword };
+      return Promise.resolve({ format: "lrc", text: "[00:00.000]hi" });
+    };
+    const adapter = createKugouAdapter(mock);
+    await expect(adapter.lyric("HASH001", "20505418", 269000, "晴天")).resolves.toEqual({
+      format: "lrc",
+      text: "[00:00.000]hi",
+    });
+    expect(received).toEqual({
+      hash: "HASH001",
+      albumAudioId: "20505418",
+      durationMs: 269000,
+      keyword: "晴天",
+    });
+    await expect(adapter.lyric("  ")).rejects.toMatchObject({ code: "VALIDATION" });
   });
 
   it("normalizes rejected IPC errors", async () => {

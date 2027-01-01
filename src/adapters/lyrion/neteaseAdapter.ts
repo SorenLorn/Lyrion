@@ -11,6 +11,7 @@ import type {
   NeteaseAudioSource,
   NeteaseCollection,
   NeteaseLoginState,
+  NeteaseLyric,
   NeteasePage,
   NeteaseSong,
   NeteaseUser,
@@ -28,6 +29,7 @@ export interface NeteaseAdapter {
   songDetail(id: string): Promise<NeteaseSong>;
   search(query: string, limit?: number, offset?: number): Promise<NeteasePage<NeteaseSong>>;
   audioSource(id: string, quality?: string): Promise<NeteaseAudioSource>;
+  lyric(id: string): Promise<NeteaseLyric>;
 }
 
 function requireNonEmpty(value: string, name: string): void {
@@ -76,6 +78,11 @@ export function createNeteaseAdapter(bridge: IpcBridge = ipc): NeteaseAdapter {
       call(() => {
         requireNonEmpty(id, "id");
         return bridge.neteaseAudioSource(id, quality);
+      }),
+    lyric: (id) =>
+      call(() => {
+        requireNonEmpty(id, "id");
+        return bridge.neteaseLyric(id);
       }),
   };
 }

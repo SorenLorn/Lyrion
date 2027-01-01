@@ -10,9 +10,10 @@
  *
  * The song id is the numeric NetEase song id; its audio URL is resolved in
  * Rust by song id (`playback.audio@1`). Scope: auth@1, library@1, catalog@1,
- * songs@1, playback.audio@1, search@1.
+ * songs@1, playback.audio@1, search@1, lyrics@1.
  */
 import { createNeteaseAdapter, type NeteaseAdapter } from '../../../../../src/adapters/lyrion/neteaseAdapter';
+import { onlineCoverProxyUrl } from '../../../../../src/adapters/lyrion/coverProxy';
 import { ipc } from '../../../../../src/lib/ipc';
 import type { NeteaseCollection, NeteaseSong } from '../../../../../src/lib/types';
 import type {
@@ -34,7 +35,7 @@ const manifest = {
         {
             id: SOURCE_ID,
             name: '网易云音乐',
-            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'playback.audio@1'],
+            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'lyrics@1', 'playback.audio@1'],
         },
     ],
 };
@@ -44,36 +45,43 @@ const locales = {
     en: { login: { title: 'NetEase Cloud Music', note: 'Scan the QR code with the NetEase Cloud Music app to sign in' } },
 };
 
-const toSourceSong = (song: NeteaseSong): FoliumSourceSong => ({
-    id: song.id,
-    title: song.title,
-    artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
-    ...(song.album
-        ? {
-              album: {
-                  id: song.album.id,
-                  name: song.album.name,
-                  ...(song.album.coverUrl ? { coverUrl: song.album.coverUrl } : {}),
-              },
-          }
-        : {}),
-    ...(song.durationMs ? { durationMs: song.durationMs } : {}),
-    ...(song.coverUrl ? { coverUrl: song.coverUrl } : {}),
-    lyricIds: { netease: song.id },
-    data: { id: song.id, ...(song.data ?? {}) } as never,
-});
+const toSourceSong = (song: NeteaseSong): FoliumSourceSong => {
+    const albumCover = onlineCoverProxyUrl(song.album?.coverUrl);
+    const coverUrl = onlineCoverProxyUrl(song.coverUrl);
+    return {
+        id: song.id,
+        title: song.title,
+        artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
+        ...(song.album
+            ? {
+                  album: {
+                      id: song.album.id,
+                      name: song.album.name,
+                      ...(albumCover ? { coverUrl: albumCover } : {}),
+                  },
+              }
+            : {}),
+        ...(song.durationMs ? { durationMs: song.durationMs } : {}),
+        ...(coverUrl ? { coverUrl } : {}),
+        lyricIds: { netease: song.id },
+        data: { id: song.id, ...(song.data ?? {}) } as never,
+    };
+};
 
-const toSourceCollection = (collection: NeteaseCollection) => ({
-    id: collection.id,
-    type: collection.kind || 'playlist',
-    name: collection.name,
-    ...(collection.coverUrl ? { coverUrl: collection.coverUrl } : {}),
-    ...(collection.description ? { description: collection.description } : {}),
-    ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
-    ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
-    ...(collection.isLiked !== undefined ? { isLiked: collection.isLiked } : {}),
-    ...(collection.data ? { data: collection.data as never } : {}),
-});
+const toSourceCollection = (collection: NeteaseCollection) => {
+    const coverUrl = onlineCoverProxyUrl(collection.coverUrl);
+    return {
+        id: collection.id,
+        type: collection.kind || 'playlist',
+        name: collection.name,
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(collection.description ? { description: collection.description } : {}),
+        ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
+        ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
+        ...(collection.isLiked !== undefined ? { isLiked: collection.isLiked } : {}),
+        ...(collection.data ? { data: collection.data as never } : {}),
+    };
+};
 
 const toSourcePage = <T, U>(page: { items: T[]; total?: number; hasMore: boolean; nextOffset: number }, map: (item: T) => U): FoliumSourcePage<U> => ({
     items: page.items.map(map),
@@ -92,9 +100,9 @@ export const createNeteaseSource = (adapter: NeteaseAdapter): FoliumSourceDef =>
             getLoginTexts: () => ({ title: '网易云音乐', note: '打开网易云音乐 App 扫描二维码登录' }),
             getLoginStatus: async (): Promise<FoliumSourceUser | null> => {
                 const user = await adapter.loginStatus();
-                return user
-                    ? { id: user.id, nickname: user.nickname, ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}) }
-                    : null;
+                if (!user) return null;
+                const avatarUrl = onlineCoverProxyUrl(user.avatarUrl);
+                return { id: user.id, nickname: user.nickname, ...(avatarUrl ? { avatarUrl } : {}) };
             },
             logout: () => adapter.logout(),
             startLogin: () => adapter.loginQrKey(),
@@ -114,6 +122,36 @@ export const createNeteaseSource = (adapter: NeteaseAdapter): FoliumSourceDef =>
             async getSong(id: string) {
                 const song = await adapter.songDetail(id);
                 return toSourceSong(song);
+            },
+        },
+        'lyrics@1': {
+            access: 'anonymous',
+            async getLyrics(song) {
+                try {
+                    const lyric = await adapter.lyric(song.id);
+                    const mainText = lyric.mainText ?? '';
+                    const hasMain = mainText.length > 0;
+                    if (!hasMain && !lyric.pureMusic) return null;
+                    return {
+                        ...(hasMain
+                            ? {
+                                  main: {
+                                      format: 'lrc' as const,
+                                      text: mainText,
+                                      ...(lyric.translationText
+                                          ? { translationText: lyric.translationText, translationFormat: 'lrc' as const }
+                                          : {}),
+                                      ...(lyric.romanizationText
+                                          ? { romanizationText: lyric.romanizationText, romanizationFormat: 'lrc' as const }
+                                          : {}),
+                                  },
+                              }
+                            : {}),
+                        ...(lyric.pureMusic ? { isPureMusic: true } : {}),
+                    };
+                } catch {
+                    return null;
+                }
             },
         },
         'search@1': {

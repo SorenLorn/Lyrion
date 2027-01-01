@@ -16,10 +16,11 @@
  * `data.hash` so `playback.audio@1` can ask Rust for the URL.
  *
  * Scope: the focused capability subset (auth@1, library@1, catalog@1,
- * songs@1, playback.audio@1, search@1). Mutations, recommendations, explore,
- * lyrics and covers remain out of scope for this milestone.
+ * songs@1, playback.audio@1, search@1, lyrics@1). Mutations, recommendations
+ * and explore remain out of scope for this milestone.
  */
 import { createKugouAdapter, type KugouAdapter } from '../../../../../src/adapters/lyrion/kugouAdapter';
+import { onlineCoverProxyUrl } from '../../../../../src/adapters/lyrion/coverProxy';
 import { ipc } from '../../../../../src/lib/ipc';
 import type { KugouCollection, KugouSong } from '../../../../../src/lib/types';
 import type {
@@ -41,7 +42,7 @@ const manifest = {
         {
             id: SOURCE_ID,
             name: '酷狗音乐',
-            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'playback.audio@1'],
+            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'lyrics@1', 'playback.audio@1'],
         },
     ],
 };
@@ -51,35 +52,42 @@ const locales = {
     en: { login: { title: 'KuGou Music', note: 'Scan the QR code with the KuGou app to sign in' } },
 };
 
-const toSourceSong = (song: KugouSong): FoliumSourceSong => ({
-    id: song.id,
-    title: song.title,
-    artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
-    ...(song.album
-        ? {
-              album: {
-                  id: song.album.id,
-                  name: song.album.name,
-                  ...(song.album.coverUrl ? { coverUrl: song.album.coverUrl } : {}),
-              },
-          }
-        : {}),
-    ...(song.durationMs ? { durationMs: song.durationMs } : {}),
-    ...(song.coverUrl ? { coverUrl: song.coverUrl } : {}),
-    ...(song.hash ? { lyricIds: { kugou: song.hash } } : {}),
-    data: { hash: song.hash, albumAudioId: song.id } as never,
-});
+const toSourceSong = (song: KugouSong): FoliumSourceSong => {
+    const albumCover = onlineCoverProxyUrl(song.album?.coverUrl);
+    const coverUrl = onlineCoverProxyUrl(song.coverUrl);
+    return {
+        id: song.id,
+        title: song.title,
+        artists: song.artists.map(artist => ({ id: artist.id, name: artist.name })),
+        ...(song.album
+            ? {
+                  album: {
+                      id: song.album.id,
+                      name: song.album.name,
+                      ...(albumCover ? { coverUrl: albumCover } : {}),
+                  },
+              }
+            : {}),
+        ...(song.durationMs ? { durationMs: song.durationMs } : {}),
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(song.hash ? { lyricIds: { kugou: song.hash } } : {}),
+        data: { hash: song.hash, albumAudioId: song.id } as never,
+    };
+};
 
-const toSourceCollection = (collection: KugouCollection) => ({
-    id: collection.id,
-    type: collection.kind || 'playlist',
-    name: collection.name,
-    ...(collection.coverUrl ? { coverUrl: collection.coverUrl } : {}),
-    ...(collection.description ? { description: collection.description } : {}),
-    ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
-    ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
-    ...(collection.data ? { data: collection.data as never } : {}),
-});
+const toSourceCollection = (collection: KugouCollection) => {
+    const coverUrl = onlineCoverProxyUrl(collection.coverUrl);
+    return {
+        id: collection.id,
+        type: collection.kind || 'playlist',
+        name: collection.name,
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(collection.description ? { description: collection.description } : {}),
+        ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
+        ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
+        ...(collection.data ? { data: collection.data as never } : {}),
+    };
+};
 
 const toSourcePage = <T, U>(page: { items: T[]; total?: number; hasMore: boolean; nextOffset: number }, map: (item: T) => U): FoliumSourcePage<U> => ({
     items: page.items.map(map),
@@ -98,9 +106,9 @@ export const createKugouSource = (adapter: KugouAdapter): FoliumSourceDef => ({
             getLoginTexts: () => ({ title: '酷狗音乐', note: '使用手机 App 扫码登录酷狗音乐' }),
             getLoginStatus: async (): Promise<FoliumSourceUser | null> => {
                 const user = await adapter.loginStatus();
-                return user
-                    ? { id: user.id, nickname: user.nickname, ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}) }
-                    : null;
+                if (!user) return null;
+                const avatarUrl = onlineCoverProxyUrl(user.avatarUrl);
+                return { id: user.id, nickname: user.nickname, ...(avatarUrl ? { avatarUrl } : {}) };
             },
             logout: () => adapter.logout(),
             startLogin: () => adapter.loginQrKey(),
@@ -120,6 +128,30 @@ export const createKugouSource = (adapter: KugouAdapter): FoliumSourceDef => ({
             async getSong(id: string) {
                 const song = await adapter.songDetail(id);
                 return toSourceSong(song);
+            },
+        },
+        'lyrics@1': {
+            access: 'anonymous',
+            async getLyrics(song) {
+                const hash =
+                    (typeof song.lyricIds?.kugou === 'string' && song.lyricIds.kugou) ||
+                    (typeof song.data?.hash === 'string' ? song.data.hash : song.id);
+                const rawAlbumAudioId = song.data?.albumAudioId;
+                const albumAudioId =
+                    typeof rawAlbumAudioId === 'string' || typeof rawAlbumAudioId === 'number'
+                        ? String(rawAlbumAudioId)
+                        : song.id;
+                try {
+                    const lyric = await adapter.lyric(hash, albumAudioId, song.durationMs ?? 0, song.title);
+                    if (!lyric.text) return null;
+                    const track = {
+                        format: (lyric.format === 'krc' ? 'krc' : 'lrc') as 'krc' | 'lrc',
+                        text: lyric.text,
+                    };
+                    return lyric.format === 'krc' ? { main: track, wordByWord: track } : { main: track };
+                } catch {
+                    return null;
+                }
             },
         },
         'search@1': {

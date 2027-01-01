@@ -3,13 +3,13 @@
 **Repository**: `SorenLorn/Lyrion`
 **Date**: 2027-01-01
 **Direction**: A — Rust 在线 Provider（`lyrion-providers` + Tauri IPC + 前端适配）
-**Status**: Milestone 4（新增网易云音乐 NetEase Cloud 与 QQ 音乐 Rust 在线 Provider，修复登录二维码图片渲染，四个扫码平台均可「扫码登录 → 拉取歌单 → 在线播放」）
+**Status**: Milestone 5（在四平台扫码/歌单/播放基础上补齐：在线歌词 `lyrics@1`、在线封面/头像代理 `lyrion-cover`、在线音频缓存清理）
 
 ---
 
 ## 1. 目标与范围
 
-按“A方向”将 Folia 的在线音源能力收回 Rust 核心：Rust 唯一持有在线协议、签名、凭证（OS keyring）、网络访问与音频缓存；前端只做展示与 IPC 适配。Folia 自带的扫码平台（波点 / 酷狗 / QQ）以及外部网易云音源，均已由 Rust 原生协议客户端实现。
+按“A方向”将 Folia 的在线音源能力收回 Rust 核心：Rust 唯一持有在线协议、签名、凭证（OS keyring）、网络访问、封面代理与音频缓存；前端只做展示与 IPC 适配。Folia 自带的扫码平台（波点 / 酷狗 / QQ）以及外部网易云音源，均已由 Rust 原生协议客户端实现。
 
 在线曲目统一使用 `online:<provider>:<mediaId>` 曲目 ID：
 
@@ -24,120 +24,99 @@
 
 | 能力 | Rust 实现 | IPC 命令 |
 | :--- | :--- | :--- |
-| 扫码登录 | `login_qr_key` / `login_qr_url` / `login_qr_check` / `login_qr_cancel` / `login_status` / `logout` | `bodian_login_qr_key` / `_url` / `_check` / `_cancel` / `bodian_login_status` / `bodian_logout` |
+| 扫码登录 | `login_qr_key` / `login_qr_url`（SVG 二维码图片）/ `login_qr_check` / `login_qr_cancel` / `login_status` / `logout` | `bodian_login_qr_key` / `_url` / `_check` / `_cancel` / `bodian_login_status` / `bodian_logout` |
 | 账号歌单 | `user_playlists`（owned + liked + collected） | `bodian_user_playlists` |
 | 歌单曲目 | `playlist_tracks`（按 source 分页） | `bodian_playlist_tracks` |
 | 搜索 | `search` | `bodian_search` |
 | 歌曲详情 | `song_detail` | `bodian_song_detail` |
 | 播放地址 | `audio_source`（checkRight + audioUrl，含试听片段） | `bodian_audio_source` |
+| 歌词 | `lyric`（`mlyric.kuwo.cn/mobi.s`；解码 `<kuwo>` 逐字时间与 `[kuwo:factors]` 八进制系数，返回 LRC + AWLRC） | `bodian_lyric` |
 | 在线播放 | `BodianOnlineResolver`：元数据 + 下载到缓存 → `AudioEngine::load` | （由播放器内部解析） |
 
 ### 1.2 KuGou / 酷狗（协议参考 KuGouMusicApi v1.6.0）
 
 | 能力 | Rust 实现 | IPC 命令 |
 | :--- | :--- | :--- |
-| 扫码登录 | `login_qr_key` / `login_qr_url` / `login_qr_check` / `login_qr_cancel` / `login_status` / `logout` | `kugou_login_qr_key` / `_url` / `_check` / `_cancel` / `kugou_login_status` / `kugou_logout` |
+| 扫码登录 | `login_qr_key` / `login_qr_url`（SVG 二维码图片）/ `login_qr_check` / `login_qr_cancel` / `login_status` / `logout` | `kugou_login_qr_key` / `_url` / `_check` / `_cancel` / `kugou_login_status` / `kugou_logout` |
 | 设备注册 | `register_dev`（RSA + AES-128-CBC 信封取 `dfid`，失败降级匿名 `-`） | （内部调用） |
 | 账号歌单 | `user_playlists`（`/v7/get_all_list`，owned + collected） | `kugou_user_playlists` |
 | 歌单曲目 | `playlist_tracks`（`/pubsongs/v2/get_other_list_file_nofilt`） | `kugou_playlist_tracks` |
 | 搜索 | `search`（`/v3/search/song`） | `kugou_search` |
 | 歌曲详情 | `song_detail`（按 `album_audio_id` 检索归一化） | `kugou_song_detail` |
 | 播放地址 | `audio_source`（`/v5/url`，`standard`→128 / `high`→320 / `lossless`·`hires`→flac） | `kugou_audio_source` |
+| 歌词 | `lyric`（`lyrics.kugou.com/v1/search` + `/download`，Android 签名；KRC 解密：跳 4 字节 `krc1` → XOR → zlib 解压；`contenttype != 0` 时为 LRC） | `kugou_lyric` |
 | 在线播放 | `KugouOnlineResolver`：元数据 + 下载到缓存 → `AudioEngine::load` | （由播放器内部解析） |
 
 ### 1.3 NetEase Cloud / 网易云音乐（协议参考 `@neteasecloudmusicapienhanced/api@4.41.1` 的经典 weapi 流程）
 
 | 能力 | Rust 实现 | IPC 命令 |
 | :--- | :--- | :--- |
-| 扫码登录 | `login_qr_key`（`/api/login/qrcode/unikey`）/ `login_qr_url`（SVG 二维码图片）/ `login_qr_check`（`/api/login/qrcode/client/login` 800/801/802/803）/ `login_qr_cancel` / `login_status`（`/api/w/nuser/account/get`）/ `logout` | `netease_login_qr_key` / `_url` / `_check` / `_cancel` / `netease_login_status` / `netease_logout` |
+| 扫码登录 | `login_qr_key`（`/api/login/qrcode/unikey`）/ `login_qr_url`（SVG 二维码图片）/ `login_qr_check`（800/801/802/803）/ `login_qr_cancel` / `login_status`（`/api/w/nuser/account/get`）/ `logout` | `netease_login_qr_key` / `_url` / `_check` / `_cancel` / `netease_login_status` / `netease_logout` |
 | 账号歌单 | `user_playlists`（`/api/user/playlist`，标记 `is_owned` / `is_liked`） | `netease_user_playlists` |
 | 歌单曲目 | `playlist_tracks`（`/api/v6/playlist/detail` 取 `trackIds` 分页 + `/api/v3/song/detail`） | `netease_playlist_tracks` |
 | 搜索 | `search`（`/api/cloudsearch/pc`） | `netease_search` |
 | 歌曲详情 | `song_detail`（`/api/v3/song/detail`） | `netease_song_detail` |
-| 播放地址 | `audio_source`（`/api/song/enhance/player/url/v1`，`standard` / `exhigh` / `lossless` / `hires`，含试听片段 `freeTrialInfo`） | `netease_audio_source` |
+| 播放地址 | `audio_source`（`/api/song/enhance/player/url/v1`，`standard` / `exhigh` / `lossless` / `hires`，含试听片段） | `netease_audio_source` |
+| 歌词 | `lyric`（`/api/song/lyric?id=..&lv=1&kv=1&tv=-1&rv=1`：主歌词 LRC + 翻译 `tlyric` + 罗马音 `romalrc` + 纯音乐标记 `pureMusic`） | `netease_lyric` |
 | 在线播放 | `NeteaseOnlineResolver`：元数据 + 下载到缓存 → `AudioEngine::load` | （由播放器内部解析） |
 
 ### 1.4 QQ Music / QQ 音乐（协议参考 `@yakult-green-tea/qq-music-api@3.3.9`）
 
 | 能力 | Rust 实现 | IPC 命令 |
 | :--- | :--- | :--- |
-| 扫码登录 | `login_qr_key`（QQ Connect `ptqrshow` 取 PNG + `qrsig`）/ `login_qr_url`（`data:image/png;base64` 二维码图片）/ `login_qr_check`（`ptqrlogin` 66/67/65/0 → `check_sig` → `login_jump` → `oauth2.0/authorize` → musicu `QQConnectLogin.LoginServer.QQLogin` 换 `musickey`）/ `login_qr_cancel` / `login_status`（`GetLoginUserInfo` 校验）/ `logout` | `qq_login_qr_key` / `_url` / `_check` / `_cancel` / `qq_login_status` / `qq_logout` |
+| 扫码登录 | `login_qr_key`（`ptqrshow` 取 PNG + `qrsig`）/ `login_qr_url`（PNG data URL）/ `login_qr_check`（`ptqrlogin` 66/67/65/0 → `check_sig` → `login_jump` → `oauth2.0/authorize` → `QQConnectLogin.LoginServer.QQLogin`）/ `login_qr_cancel` / `login_status` / `logout` | `qq_login_qr_key` / `_url` / `_check` / `_cancel` / `qq_login_status` / `qq_logout` |
 | 账号歌单 | `user_playlists`（`GetPlaylistByUin` 自建 + `CgiGetPlaylistFavInfo` 收藏） | `qq_user_playlists` |
 | 歌单曲目 | `playlist_tracks`（`music.srfDissInfo.aiDissInfo/uniform_get_Dissinfo`） | `qq_playlist_tracks` |
 | 搜索 | `search`（`music.search.SearchCgiService/DoSearchForQQMusicLite` 精简版匿名搜索） | `qq_search` |
 | 歌曲详情 | `song_detail`（`music.pf_song_detail_svr/get_song_detail_yqq`） | `qq_song_detail` |
-| 播放地址 | `audio_source`（登录：网页播放器身份 `music.vkey.GetVkey/UrlGetVkey`；匿名回退：`vkey.GetVkeyServer/CgiGetVkey`，按 128/320/flac/ape 映射文件名） | `qq_audio_source` |
+| 播放地址 | `audio_source`（登录：网页播放器身份 `music.vkey.GetVkey/UrlGetVkey`；匿名回退：`vkey.GetVkeyServer/CgiGetVkey`，128/320/flac/ape 文件名映射） | `qq_audio_source` |
+| 歌词 | `lyric`（精简版 musicu `music.musichallSong.PlayLyricInfo/GetPlayLyricInfo`；按参考 `qrcDecrypt` 移植的 3DES + zlib 解密，输出 QRC XML 或 LRC，含翻译/罗马音） | `qq_lyric` |
 | 在线播放 | `QqOnlineResolver`：元数据 + 下载到缓存 → `AudioEngine::load` | （由播放器内部解析） |
 
-**尚未包含**（后续里程碑）：
+### 1.5 横切能力
 
-- 歌词、封面代理、歌单写入、红心/收藏、推荐/探索、电台、听歌排行；
+- **在线歌词 `lyrics@1`**：四个 Folia 音源均声明 `lyrics@1`（`access: 'anonymous'`），按契约返回 `main` / `wordByWord`：Bodian 为 LRC + `awlrc`；KuGou 为 `krc`（同时作为 `main` 与 `wordByWord`）或 `lrc`；NetEase 为 LRC + 翻译/罗马音 + `isPureMusic`；QQ 为 `qrc`（`wordByWord`）或 `lrc`（`main`），翻译/罗马音随附。
+- **在线封面/头像代理**：新增 `lyrion-cover` 自定义协议（`http://lyrion-cover.localhost/online?url=<encoded>`）。Rust 只允许抓取各平台 CDN 白名单域名（`.music.126.net`、`.gtimg.cn`、`.qlogo.cn`、`.qq.com`、`.kugou.com`、`.kugoucdn.com`、`.kuwo.cn`、`.kwcdn.com`），仅接受 `image/*`、上限 8 MiB，返回 `Cache-Control: max-age=3600`；Folia 四个音源在 `toSourceSong` / `toSourceCollection` / `getLoginStatus` 中统一将远程封面与头像改写为该代理地址，绕过 WebView CSP 对远程图片的拦截。
+- **在线音频缓存清理**：每个平台缓存目录上限 512 MiB（`cache::DEFAULT_CACHE_LIMIT_BYTES`）。每次下载后按修改时间从旧到新删除，直到总大小不超上限；当前正在播放/刚下载的文件永不删除，残留 `.part` 临时文件一律清理。
+
+### 1.6 尚未包含（后续里程碑）
+
+- 歌单写入/收藏/红心（`mutations@1`）、推荐/探索（`recommendations@1` / `explore@1`）、电台、听歌排行、听歌上报（`reports@1`）；
 - 在线音频流式播放（当前为下载到本地缓存再播放，首次起播有下载等待）；
-- 缓存淘汰策略（当前无上限清理，仅按文件存在判断）；
-- QQ 音乐真实登录后的端到端联调（`ptlogin` 匿名流程已实测；带凭证的歌单/播放需用户手机扫码确认，未在自动化环境验证）。
+- QQ 音乐真实登录后的端到端联调（`ptlogin` 匿名流程与歌词已实测；带凭证的歌单/播放需用户手机扫码确认，未在自动化环境验证）；
+- 其他平台（Apple Music / Spotify / YouTube Music / 飞牛 / 洛雪）。
 
 ## 2. 实现位置
 
-### 2.1 Rust `lyrion-providers::bodian`（`crates/lyrion-providers/src/bodian/mod.rs`）
+### 2.1 Rust `lyrion-providers` 共享模块
 
-- `BodianClient`：设备 ID、`reqwest::blocking::Client`、待处理 QR 会话与内存会话；
-- 桌面协议签名 `sign_query`（md5 + 排序参数 + body 摘要）；
-- `CallKind` 收拢协议调用形态（`SignedPublic` / `SignedPost` / `SignedAuth` / `Authed` / `Public`）；
-- 会话持久化：`keyring` crate（`com.sorenlorn.lyrion.bodian` / `session`），不可用降级内存会话；
-- `download_audio`（http(s) 校验、512 MiB 上限、临时文件原子改名）；
-- `resolve_online_track`：`song_detail` 取元数据与 `freeSign` → `audio_source` 取 URL → 下载缓存 → 返回 `(BodianSong, 缓存路径)`；
-- 6 项单测。
+- `bodian/mod.rs`：`BodianClient`（签名、QR、会话 keyring、歌单、搜索、详情、播放地址、歌词解码、`download_audio`、`resolve_online_track`、缓存清理）；
+- `kugou/mod.rs`：`KugouClient`（Web/Android/注册签名、`register_dev`、QR、会话 keyring、歌单、搜索、详情、播放地址、歌词与 KRC 解码、下载与缓存清理）；
+- `netease/mod.rs`：`NeteaseClient`（`weapi` 加密、cookie jar、QR、会话 keyring、歌单、曲目、搜索、详情、播放地址、歌词、下载与缓存清理）；
+- `qq/mod.rs` + `qq/qrc.rs`：`QqClient`（ptlogin QR 与凭证交换、musicu 网页播放器/匿名传输、歌单、搜索、详情、播放地址、歌词与 QRC 解密、下载与缓存清理）；
+- `qr.rs`：`qr_svg_data_url`（`qrcode` crate → SVG data URL）；
+- `cover.rs`：`cover_proxy_target` / `validate_cover_url` / `fetch_cover`（封面代理与域名白名单）；
+- `cache.rs`：`prune_cache_dir`（按 mtime 清理，保留当前文件，清理 `.part`）。
 
-### 2.2 Rust `lyrion-providers::kugou`（`crates/lyrion-providers/src/kugou/mod.rs`）
+### 2.2 播放器在线解析（`src-tauri/src/player/online.rs` + `mod.rs`）
 
-- `KugouClient::new(guid)`：由持久 GUID（`<data_dir>/kugou_guid.txt`）派生 `mid`（MD5 十六进制转十进制大数）；
-- 签名：Web / Android / 注册（AES-128-CBC + RSA PKCS#1 v1.5 信封取 `dfid`）、请求 key（`sign_key`）；
-- 会话持久化：`keyring` crate（`com.sorenlorn.lyrion.kugou` / `session`）；
-- `resolve_online_track`：`song_detail` → `audio_source` → 下载缓存 → 返回 `(KugouSong, 缓存路径)`，缓存文件 `kugou-<albumAudioId>.<ext>`；
-- 14 项单测。
+- `OnlineResolver` trait + `BodianOnlineResolver` / `KugouOnlineResolver` / `NeteaseOnlineResolver` / `QqOnlineResolver`；
+- `CompositeOnlineResolver` 按 `online:bodian:` / `online:kugou:` / `online:netease:` / `online:qq:` 前缀路由；`resolve_summary` 不下载，`resolve_track` 才下载。
 
-### 2.3 Rust `lyrion-providers::netease`（`crates/lyrion-providers/src/netease/mod.rs`）
+### 2.3 Tauri 宿主（`src-tauri/src/lib.rs`）
 
-- `NeteaseClient`：`weapi` 加密（AES-128-CBC 两次 + 无填充 RSA modpow，公钥由 SPKI DER 解析出 128 字节模数；固定密钥向量单测与参考实现逐字节一致）；cookie jar（登录 Cookie + 客户端默认 Cookie + 响应 `Set-Cookie` 合并）；待处理 QR 会话；
-- 会话持久化：`keyring` crate（`com.sorenlorn.lyrion.netease` / `session`），保存账户资料与 Cookie；不可用降级内存会话；
-- `resolve_online_track`：`song_detail` → `audio_source` → 下载缓存 → 返回 `(NeteaseSong, 缓存路径)`，缓存文件 `netease-<songId>.<ext>`；
-- 9 项单测（weapi 向量、RSA 模数、随机 key、二维码图片、音质映射、歌曲/歌单归一化、ID 校验、Cookie/URL 工具）。
+- `AppState` 持有 `bodian` / `kugou` / `netease` / `qq` 客户端槽位；`setup_state` 注册四个 resolver；
+- 注册 `lyrion-cover` 自定义协议处理器（`cover_protocol_response`）；
+- 四平台共 48 个 `#[tauri::command]`（每个平台 11 个主命令 + 1 个 `*_lyric` 命令）；生成 handler 共 90 条；单测命令计数断言 90。
 
-### 2.4 Rust `lyrion-providers::qq`（`crates/lyrion-providers/src/qq/mod.rs`）
+### 2.4 前端与 Folia
 
-- `QqClient`：ptlogin 扫码（`ptqrshow` PNG 校验与 `qrsig` 提取、`hash33` `ptqrtoken`、`ptuiCB` 解析、`check_sig` → `login_jump` → `authorize` → `QQLogin` 换凭证）；musicu 传输（匿名精简版搜索、匿名详情、匿名 `CgiGetVkey`、带凭证网页播放器身份 `comm + g_tk + Cookie` 的 `UrlGetVkey` / 歌单读取）；
-- 会话持久化：`keyring` crate（`com.sorenlorn.lyrion.qq` / `session`），保存 `musicid` / `musickey` / 昵称头像等；不可用降级内存会话；
-- `resolve_online_track`：`song_detail` 取 `media_mid` → `audio_source`（带凭证尝试，失败回退匿名 128）→ 下载缓存 → 返回 `(QqSong, 缓存路径)`，缓存文件 `qq-<songmid>.<ext>`；
-- 11 项单测（`hash33`、`ptuiCB`、可信跳转校验、查询参数、音质/文件名映射、搜索条目归一化、vkey 解析、歌单归一化、凭证校验、songmid 校验、Cookie 域名提取）。
-
-### 2.5 共享二维码图片工具（`crates/lyrion-providers/src/qr.rs`）
-
-- `qr_svg_data_url`：用 `qrcode` crate 生成 SVG QR 并编码为 `data:image/svg+xml;base64,...`；
-- Folia 登录窗口把 `createQr(key)` 的返回值作为 `<img src>` 渲染，因此四个平台的 `*_login_qr_url` 现均返回可直接显示的二维码图片 data URL（波点 / 酷狗 / 网易云为 SVG，QQ 为 ptlogin 直出的 PNG）；
-- 2 项单测。
-
-### 2.6 播放器在线解析（`src-tauri/src/player/online.rs` + `mod.rs`）
-
-- `OnlineResolver` trait：`handles(track_id)` / `resolve_summary` / `resolve_track`；
-- `BodianOnlineResolver`、`KugouOnlineResolver`、`NeteaseOnlineResolver`、`QqOnlineResolver`：各自共享客户端槽位、缓存目录、内存元数据缓存；
-- `CompositeOnlineResolver`：按 `online:bodian:` / `online:kugou:` / `online:netease:` / `online:qq:` 前缀路由；
-- `resolve_summary` 只取元数据（不下载全部队列）；只有起始曲目 `resolve_track` 才触发下载。
-
-### 2.7 Tauri 宿主（`src-tauri/src/lib.rs`）
-
-- `AppState` 新增 `netease` / `qq` 共享槽位（与 `bodian` / `kugou` 同构），`setup_state` 构造四个 resolver 组成 `CompositeOnlineResolver`；
-- 新增 22 个 `#[tauri::command]`（NetEase 11 个 + QQ 11 个），全部 `async` 且经 `run_blocking`；注册进 `generate_handler!`（64 → 86 条）；
-- `src-tauri/src/lib.rs` 单测命令计数断言同步为 86。
-
-### 2.8 前端与 Folia
-
-- `src/lib/types.ts`：NetEase / QQ DTO；
-- `src/lib/ipc.ts`：`IpcBridge` + `realBridge` + `ipc` wrapper 三处接入 22 个方法；
-- `src/test/mockIpc.ts`：22 个 mock 方法；
-- `src/adapters/lyrion/neteaseAdapter.ts`、`qqAdapter.ts`（各 5 项单测）；
-- `src/adapters/lyrion/capabilities.ts`：`online.providers` 更新为包含四个平台的 44 个在线 IPC 命令；
-- `folia/src/services/onlineMusic/web/neteaseLyrion.ts`、`qqLyrion.ts`：Tauri 模式下注册 `netease` / `qq` 音源（`auth@1`、`library@1`、`catalog@1`、`songs@1`、`playback.audio@1`、`search@1`）；`bootstrap.tsx` 内 `isTauriRuntime()` 分支依次注册 `bodian` / `kugou` / `netease` / `qq`；
-- `folia/src/services/lyrionPlaybackRuntime.ts`：`trackIdOf` 新增 `netease` → `online:netease:<songId>`、`qq` → `online:qq:<songmid>` 映射。
+- `src/lib/types.ts` / `src/lib/ipc.ts` / `src/test/mockIpc.ts`：四平台 DTO、48 个 IPC 方法与 mock；
+- `src/adapters/lyrion/{bodian,kugou,netease,qq}Adapter.ts` 及各自单测（每个适配器含歌词调用与校验测试）；
+- `src/adapters/lyrion/coverProxy.ts`（+ 单测）：`onlineCoverProxyUrl` 远程封面/头像 → `lyrion-cover` 代理 URL；
+- `folia/src/services/onlineMusic/web/{bodian.ts,kugouLyrion.ts,neteaseLyrion.ts,qqLyrion.ts}`：注册四平台音源，能力包括 `search@1`、`songs@1`、`auth@1`、`library@1`、`catalog@1`、`lyrics@1`、`playback.audio@1`；封面/头像经 `onlineCoverProxyUrl` 代理；
+- `folia/src/bootstrap.tsx`：Tauri 模式下注册四个音源；`lyrionPlaybackRuntime.ts`：`trackIdOf` 映射四个平台的在线曲目 ID；
+- `src/adapters/lyrion/capabilities.ts`：`online.providers` 列出 48 个在线 IPC 命令，说明歌词、封面代理与缓存清理。
 
 ## 3. 验证结果
 
@@ -145,25 +124,26 @@
 | :--- | :--- |
 | `cargo fmt --all -- --check` | PASS |
 | `cargo clippy --workspace --all-targets --offline -- -D warnings` | PASS |
-| `cargo test --workspace --offline` | PASS（`lyrion_providers` 57 项：bodian 6、kugou 14、netease 9、qq 11、qr 2、local 15；Tauri 命令规范/计数 86；0 failed） |
+| `cargo test --workspace --offline` | PASS（`lyrion_providers` 71 项：含 cache 3、cover 2、bodian 8、kugou 15、netease 10、qq 14+、qr 2、local 15；Tauri 命令规范/计数 90；0 failed） |
 | `npm run typecheck` | PASS |
 | `npm run typecheck:folia` | PASS |
-| `npm test` | PASS（31 文件 / 187 测试） |
+| `npm test` | PASS（32 文件 / 194 测试） |
 | `npm run build:folia` | PASS |
 
-### 3.1 真实网络冒烟（匿名接口，临时探针程序已删除）
+### 3.1 真实网络冒烟（临时探针程序已删除）
 
-在本机可联网环境下，用临时 Rust 探针直接驱动新增的 `NeteaseClient` / `QqClient`：
-
-- **网易云**：`login_qr_key` 返回 unikey、`login_qr_url` 返回 SVG data URL、`login_qr_check` 返回 `waiting`；`search("纯音乐")` 返回 3 条并带 `total`；`song_detail` 返回时长等元数据；`audio_source(standard)` 返回可播放 URL；`download_audio` 实际下载 3,843,178 字节到临时文件。
-- **QQ 音乐**：`login_qr_key` 返回 `qrsig` 与 PNG data URL、`login_qr_check` 返回 `waiting`；`search("周杰伦")` 返回 3 条（含 `media_mid`）与 `total=998`；`song_detail` 返回时长等元数据。匿名 `CgiGetVkey` 请求格式与参考实现一致，但上游对匿名请求返回空 `purl`（`result: 104003`），符合 QQ 需登录才能取播放链接的现状。
-- 注：真实扫码确认需要用户手机操作，未在自动化环境执行；Web 端 `weapi`、ptlogin、musicu 的协议细节均通过离线单测覆盖。
+- **网易云**：`login_qr_key`/`login_qr_url`/`login_qr_check(waiting)`；`search("纯音乐")`、`song_detail`、`audio_source(standard)` 与 `download_audio`（实际下载 3,843,178 字节）；`lyric(186016)` 返回主歌词 2,486 字符 + 翻译 719 字符。
+- **QQ 音乐**：`login_qr_key`（PNG data URL）/`login_qr_check(waiting)`；`search("周杰伦")`（`total=998`）、`song_detail`；`lyric("0039MnYb0qxYhV")` 返回 `qrc` 格式 9,821 字符（`<?xml ...><QrcInfos>...`）。匿名 `CgiGetVkey` 返回空 `purl`（`result: 104003`），符合需登录取播放链接的现状。
+- **波点**：`lyric("228908")` 返回主歌词 2,623 字符 + 逐字 `awlrc` 8,287 字符。
+- **酷狗**：`lyric(hash, album_audio_id, 269000ms, "晴天")` 返回 `krc` 格式 7,221 字符（已解出 `[234,3050]<0,330,0>故...` 逐字时间）。
+- **QQ 歌词解密**：将参考 `qrcDecrypt.ts` 的 3DES（含其自定义 S-box）与 zlib 流程原样移植到 `qq/qrc.rs`，离线单测向量与真实接口解出 XML 均通过。
 
 ## 4. 已知限制与后续
 
-- **在线播放采用“下载到缓存再看本地文件”**：首次起播需要等待整首下载完成（无流式/边下边播）；后续可改为分块缓存或引擎流式解码。
-- **缓存无上限**：目前按文件存在即复用，未做 LRU/容量清理。
-- **QQ 音乐带凭证接口未做真实登录验证**：歌单读取与 `UrlGetVkey` 按参考实现的网页播放器身份（`ct: 24`、`platform: yqq.json`、`g_tk` 由 `musickey` 计算）实现；如上游对网页身份有额外限制，可能需要在后续补充参考包的完整 Android 设备身份/QIMEI 流程。
-- **网易云只实现 `weapi` 经典流程**：未实现新版 `xeapi` / `neapi` / 匿名 `MUSIC_A` 注册；若上游未来下线 `weapi` 需跟进（当前实测 `weapi` 的 unikey / 搜索 / 详情 / 播放地址均可用）。
-- **其余平台**：Apple Music / Spotify / YouTube Music / 飞牛 / 洛雪未接入；歌词、封面代理、歌单写入、推荐等能力仍不在范围。
+- **在线播放仍是“下载到缓存再播”**：首次起播需要等待整首下载完成（无流式/边下边播）。
+- **缓存上限为每平台 512 MiB**：按修改时间清理最旧文件；正在播放的文件受保护，单文件超过上限时可能超出配额。
+- **QQ 音乐带凭证接口未做真实登录验证**：歌单读取与 `UrlGetVkey` 按参考实现的网页播放器身份实现，如上游限制网页身份，后续需补 Android 设备身份/QIMEI 流程。
+- **网易云仅 weapi 经典流程**：未实现 `xeapi` / `neapi` / 匿名 `MUSIC_A` 注册。
+- **封面代理仅白名单 CDN**：未列入白名单的新域名会被拒绝（返回 400/502）。
+- **其余平台与业务**：Apple Music / Spotify / YouTube Music / 飞牛 / 洛雪未接入；歌单写入、红心收藏、推荐/探索、听歌上报、电台等仍不在范围。
 - **`keyring` 在无桌面环境不可用**：降级为内存会话（不跨重启）。

@@ -264,7 +264,7 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     },
     bodianLoginQrUrl: (key: string) => {
       calls.push("bodian_login_qr_url");
-      return Promise.resolve(`https://bodian-oia.kuwo.cn/bodian/download.html?pageName=login_pc&pt=3&id=${encodeURIComponent(key)}`);
+      return Promise.resolve("data:image/svg+xml;base64,Ym9kaWFuLXFy");
     },
     bodianLoginQrCheck: () => {
       calls.push("bodian_login_qr_check");
@@ -302,13 +302,17 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       calls.push("bodian_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${musicId}.mp3`, quality: "high" });
     },
+    bodianLyric: (id: string) => {
+      calls.push("bodian_lyric");
+      return Promise.resolve({ mainText: `[00:00.000]${id}` });
+    },
     kugouLoginQrKey: () => {
       calls.push("kugou_login_qr_key");
       return Promise.resolve("mock-kugou-qr-key");
     },
     kugouLoginQrUrl: (key: string) => {
       calls.push("kugou_login_qr_url");
-      return Promise.resolve(`https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=${encodeURIComponent(key)}`);
+      return Promise.resolve("data:image/svg+xml;base64,a3Vnb3UtcXI=" );
     },
     kugouLoginQrCheck: () => {
       calls.push("kugou_login_qr_check");
@@ -345,6 +349,10 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     kugouAudioSource: (hash: string) => {
       calls.push("kugou_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${hash}.mp3`, quality: "320" });
+    },
+    kugouLyric: (hash: string) => {
+      calls.push("kugou_lyric");
+      return Promise.resolve({ format: "lrc", text: `[00:00.000]${hash}` });
     },
     neteaseLoginQrKey: () => {
       calls.push("netease_login_qr_key");
@@ -389,6 +397,10 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     neteaseAudioSource: (id: string) => {
       calls.push("netease_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${id}.mp3`, quality: "standard" });
+    },
+    neteaseLyric: (id: string) => {
+      calls.push("netease_lyric");
+      return Promise.resolve({ mainText: `[00:00.000]${id}` });
     },
     qqLoginQrKey: () => {
       calls.push("qq_login_qr_key");
@@ -438,6 +450,10 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
     qqAudioSource: (songmid: string) => {
       calls.push("qq_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${songmid}.mp3`, quality: "128" });
+    },
+    qqLyric: (songmid: string) => {
+      calls.push("qq_lyric");
+      return Promise.resolve({ format: "lrc", text: `[00:00.000]${songmid}` });
     },
     playerGetState: () => {
       calls.push("player_get_state");

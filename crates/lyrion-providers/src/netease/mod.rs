@@ -271,6 +271,19 @@ pub struct NeteaseAudioSource {
     pub clip_start_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NeteaseLyric {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub romanization_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pure_music: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 struct QrSession {
     key: String,
@@ -874,6 +887,53 @@ impl NeteaseClient {
         })
     }
 
+    /// Fetch lyrics for a numeric NetEase song id (classic public lyric API).
+    pub fn lyric(&self, id: &str) -> ApiResult<NeteaseLyric> {
+        let song_id = parse_positive_id(id, "netease song id")?;
+        let url = format!("{API_BASE}/api/song/lyric?id={song_id}&lv=1&kv=1&tv=-1&rv=1");
+        let response = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(20))
+            .header(reqwest::header::REFERER, API_BASE)
+            .header(reqwest::header::USER_AGENT, WEAPI_USER_AGENT)
+            .header(reqwest::header::COOKIE, self.cookie_header())
+            .send()
+            .map_err(|e| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    format!("netease lyric request: {e}"),
+                )
+            })?;
+        let status = response.status();
+        self.update_cookies_from_headers(response.headers());
+        let text = response.text().map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("netease lyric response: {e}"),
+            )
+        })?;
+        if !status.is_success() {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("netease lyric HTTP {}", status.as_u16()),
+            ));
+        }
+        if text.len() > MAX_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                "netease lyric response exceeded size limit",
+            ));
+        }
+        let body: Value = serde_json::from_str(&text).map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("netease lyric response is not JSON: {e}"),
+            )
+        })?;
+        normalize_lyric_response(&body)
+    }
+
     /// Download an audio URL to `dest` (atomic write via a temporary file).
     /// Refuses non-http(s) URLs and caps the download at 512 MiB.
     pub fn download_audio(&self, url: &str, dest: &std::path::Path) -> ApiResult<u64> {
@@ -964,8 +1024,45 @@ impl NeteaseClient {
         if needs_download {
             self.download_audio(&audio.url, &dest)?;
         }
+        let _ = crate::cache::prune_cache_dir(
+            cache_dir,
+            crate::cache::DEFAULT_CACHE_LIMIT_BYTES,
+            Some(&dest),
+        );
         Ok((song, dest))
     }
+}
+
+fn normalize_lyric_response(body: &Value) -> ApiResult<NeteaseLyric> {
+    let code = value_to_i64(body.get("code")).unwrap_or(200);
+    if code != 200 {
+        return Err(ApiError::new(
+            ApiErrorCode::ProviderNetwork,
+            format!("netease lyric failed (code {code})"),
+        ));
+    }
+    let non_empty = |pointer: &str| {
+        body.pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string)
+    };
+    let main_text = non_empty("/lrc/lyric");
+    let translation_text = non_empty("/tlyric/lyric");
+    let romanization_text = non_empty("/romalrc/lyric");
+    let pure_music = if body.get("pureMusic").and_then(Value::as_bool) == Some(true)
+        || body.get("nolyric").and_then(Value::as_bool) == Some(true)
+    {
+        Some(true)
+    } else {
+        None
+    };
+    Ok(NeteaseLyric {
+        main_text,
+        translation_text,
+        romanization_text,
+        pure_music,
+    })
 }
 
 fn default_cookies() -> BTreeMap<String, String> {
@@ -1185,6 +1282,30 @@ mod tests {
         );
         let image = NeteaseClient::login_qr_url("abc-123");
         assert!(image.starts_with("data:image/svg+xml;base64,"));
+    }
+
+    #[test]
+    fn normalizes_netease_lyric() {
+        let body = json!({
+            "code": 200,
+            "lrc": { "lyric": "[00:00.000]hello\n" },
+            "tlyric": { "lyric": "[00:00.000]你好\n" },
+            "romalrc": { "lyric": "[00:00.000]ha lo\n" }
+        });
+        let lyric = normalize_lyric_response(&body).unwrap();
+        assert_eq!(lyric.main_text.as_deref(), Some("[00:00.000]hello\n"));
+        assert_eq!(lyric.translation_text.as_deref(), Some("[00:00.000]你好\n"));
+        assert_eq!(
+            lyric.romanization_text.as_deref(),
+            Some("[00:00.000]ha lo\n")
+        );
+        assert!(lyric.pure_music.is_none());
+
+        let instrumental = json!({ "code": 200, "pureMusic": true, "lrc": { "lyric": "" } });
+        let lyric = normalize_lyric_response(&instrumental).unwrap();
+        assert!(lyric.main_text.is_none());
+        assert!(lyric.translation_text.is_none());
+        assert_eq!(lyric.pure_music, Some(true));
     }
 
     #[test]

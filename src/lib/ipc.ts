@@ -19,6 +19,7 @@ import type {
   BodianAudioSource,
   BodianCollection,
   BodianLoginState,
+  BodianLyric,
   BodianPage,
   BodianSong,
   BodianUser,
@@ -29,6 +30,7 @@ import type {
   KugouAudioSource,
   KugouCollection,
   KugouLoginState,
+  KugouLyric,
   KugouPage,
   KugouSong,
   KugouUser,
@@ -38,6 +40,7 @@ import type {
   NeteaseAudioSource,
   NeteaseCollection,
   NeteaseLoginState,
+  NeteaseLyric,
   NeteasePage,
   NeteaseSong,
   NeteaseUser,
@@ -57,6 +60,7 @@ import type {
   QqAudioSource,
   QqCollection,
   QqLoginState,
+  QqLyric,
   QqPage,
   QqSong,
   QqUser,
@@ -162,6 +166,7 @@ export interface IpcBridge {
     freeSign?: string,
     quality?: string,
   ): Promise<BodianAudioSource>;
+  bodianLyric(id: string): Promise<BodianLyric>;
   kugouLoginQrKey(): Promise<string>;
   kugouLoginQrUrl(key: string): Promise<string>;
   kugouLoginQrCheck(key: string): Promise<KugouLoginState>;
@@ -181,6 +186,12 @@ export interface IpcBridge {
     albumAudioId?: string,
     quality?: string,
   ): Promise<KugouAudioSource>;
+  kugouLyric(
+    hash: string,
+    albumAudioId?: string,
+    durationMs?: number,
+    keyword?: string,
+  ): Promise<KugouLyric>;
   neteaseLoginQrKey(): Promise<string>;
   neteaseLoginQrUrl(key: string): Promise<string>;
   neteaseLoginQrCheck(key: string): Promise<NeteaseLoginState>;
@@ -203,6 +214,7 @@ export interface IpcBridge {
     offset?: number,
   ): Promise<NeteasePage<NeteaseSong>>;
   neteaseAudioSource(id: string, quality?: string): Promise<NeteaseAudioSource>;
+  neteaseLyric(id: string): Promise<NeteaseLyric>;
   qqLoginQrKey(): Promise<string>;
   qqLoginQrUrl(key: string): Promise<string>;
   qqLoginQrCheck(key: string): Promise<QqLoginState>;
@@ -222,6 +234,7 @@ export interface IpcBridge {
     mediaId?: string,
     quality?: string,
   ): Promise<QqAudioSource>;
+  qqLyric(songmid: string): Promise<QqLyric>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
   playerLoad(
@@ -342,6 +355,7 @@ function realBridge(): IpcBridge {
         freeSign: freeSign ?? null,
         quality: quality ?? null,
       }),
+    bodianLyric: (id) => invoke<BodianLyric>("bodian_lyric", { id }),
     kugouLoginQrKey: () => invoke<string>("kugou_login_qr_key"),
     kugouLoginQrUrl: (key) => invoke<string>("kugou_login_qr_url", { key }),
     kugouLoginQrCheck: (key) => invoke<KugouLoginState>("kugou_login_qr_check", { key }),
@@ -371,6 +385,13 @@ function realBridge(): IpcBridge {
         hash,
         albumAudioId: albumAudioId ?? null,
         quality: quality ?? null,
+      }),
+    kugouLyric: (hash, albumAudioId, durationMs, keyword) =>
+      invoke<KugouLyric>("kugou_lyric", {
+        hash,
+        albumAudioId: albumAudioId ?? null,
+        durationMs: durationMs ?? null,
+        keyword: keyword ?? null,
       }),
     neteaseLoginQrKey: () => invoke<string>("netease_login_qr_key"),
     neteaseLoginQrUrl: (key) => invoke<string>("netease_login_qr_url", { key }),
@@ -402,6 +423,7 @@ function realBridge(): IpcBridge {
         id,
         quality: quality ?? null,
       }),
+    neteaseLyric: (id) => invoke<NeteaseLyric>("netease_lyric", { id }),
     qqLoginQrKey: () => invoke<string>("qq_login_qr_key"),
     qqLoginQrUrl: (key) => invoke<string>("qq_login_qr_url", { key }),
     qqLoginQrCheck: (key) => invoke<QqLoginState>("qq_login_qr_check", { key }),
@@ -432,6 +454,7 @@ function realBridge(): IpcBridge {
         mediaId: mediaId ?? null,
         quality: quality ?? null,
       }),
+    qqLyric: (songmid) => invoke<QqLyric>("qq_lyric", { songmid }),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
     playerGetQueue: () => invoke<QueueSnapshot>("player_get_queue"),
     playerLoad: (trackId, startMs, autoplay) =>
@@ -613,6 +636,7 @@ export const ipc: IpcBridge = {
   bodianSearch: (query, limit, offset) => currentBridge().bodianSearch(query, limit, offset),
   bodianAudioSource: (musicId, freeSign, quality) =>
     currentBridge().bodianAudioSource(musicId, freeSign, quality),
+  bodianLyric: (id) => currentBridge().bodianLyric(id),
   kugouLoginQrKey: () => currentBridge().kugouLoginQrKey(),
   kugouLoginQrUrl: (key) => currentBridge().kugouLoginQrUrl(key),
   kugouLoginQrCheck: (key) => currentBridge().kugouLoginQrCheck(key),
@@ -626,6 +650,8 @@ export const ipc: IpcBridge = {
   kugouSearch: (query, limit, offset) => currentBridge().kugouSearch(query, limit, offset),
   kugouAudioSource: (hash, albumAudioId, quality) =>
     currentBridge().kugouAudioSource(hash, albumAudioId, quality),
+  kugouLyric: (hash, albumAudioId, durationMs, keyword) =>
+    currentBridge().kugouLyric(hash, albumAudioId, durationMs, keyword),
   neteaseLoginQrKey: () => currentBridge().neteaseLoginQrKey(),
   neteaseLoginQrUrl: (key) => currentBridge().neteaseLoginQrUrl(key),
   neteaseLoginQrCheck: (key) => currentBridge().neteaseLoginQrCheck(key),
@@ -640,6 +666,7 @@ export const ipc: IpcBridge = {
   neteaseSearch: (query, limit, offset) =>
     currentBridge().neteaseSearch(query, limit, offset),
   neteaseAudioSource: (id, quality) => currentBridge().neteaseAudioSource(id, quality),
+  neteaseLyric: (id) => currentBridge().neteaseLyric(id),
   qqLoginQrKey: () => currentBridge().qqLoginQrKey(),
   qqLoginQrUrl: (key) => currentBridge().qqLoginQrUrl(key),
   qqLoginQrCheck: (key) => currentBridge().qqLoginQrCheck(key),
@@ -652,6 +679,7 @@ export const ipc: IpcBridge = {
   qqSearch: (query, limit, offset) => currentBridge().qqSearch(query, limit, offset),
   qqAudioSource: (songmid, mediaId, quality) =>
     currentBridge().qqAudioSource(songmid, mediaId, quality),
+  qqLyric: (songmid) => currentBridge().qqLyric(songmid),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),
   playerLoad: (trackId, startMs, autoplay) =>

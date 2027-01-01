@@ -187,6 +187,16 @@ pub struct BodianAudioSource {
     pub clip_start_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodianLyric {
+    /// Line-timed LRC text (word-timing tags stripped).
+    pub main_text: String,
+    /// Word-timed `awlrc` text when the source carries `<kuwo>` timing pairs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_by_word_text: Option<String>,
+}
+
 /// Call shape flags for `BodianClient::call`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallKind {
@@ -200,6 +210,8 @@ enum CallKind {
     Authed,
     /// GET unsigned, no account session (anonymous catalog).
     Public,
+    /// GET unsigned, no account session, lyric origin (`mlyric.kuwo.cn`).
+    Lyric,
 }
 
 impl CallKind {
@@ -210,6 +222,7 @@ impl CallKind {
             Self::SignedAuth => ("GET", true, false, false),
             Self::Authed => ("GET", false, false, false),
             Self::Public => ("GET", false, true, false),
+            Self::Lyric => ("GET", false, true, true),
         }
     }
 }
@@ -982,6 +995,39 @@ impl BodianClient {
         Ok(total)
     }
 
+    /// Fetch lyrics for a song id (`bodian-music-api` `lyrics` operation).
+    pub fn lyric(&self, id: &str) -> ApiResult<BodianLyric> {
+        let id = id.trim();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ApiError::validation("bodian lyric id must be numeric"));
+        }
+        use base64::Engine as _;
+        let query = format!(
+            "type=lyric&req=2&lrcx=1&rid={id}&songname=&artist=&corp=kuwo&fromchannel=bodian"
+        );
+        let q = base64::engine::general_purpose::STANDARD.encode(query.as_bytes());
+        let data = self.call(
+            CallKind::Lyric,
+            "/mobi.s",
+            &[("f", "bodian".to_string()), ("q", q)],
+            None,
+            None,
+        )?;
+        let content = data.get("content").and_then(Value::as_str).ok_or_else(|| {
+            ApiError::new(ApiErrorCode::NotFound, "bodian lyric content is missing")
+        })?;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(content)
+            .map_err(|e| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    format!("bodian lyric decode: {e}"),
+                )
+            })?;
+        let text = String::from_utf8_lossy(&raw);
+        Ok(decode_bodian_lyrics(&text))
+    }
+
     /// Metadata + audio for a track id of the form `online:bodian:<musicId>`.
     ///
     /// `freeSign` comes from the song detail; quality defaults to `high`.
@@ -1012,8 +1058,136 @@ impl BodianClient {
         if needs_download {
             self.download_audio(&audio.url, &dest)?;
         }
+        let _ = crate::cache::prune_cache_dir(
+            cache_dir,
+            crate::cache::DEFAULT_CACHE_LIMIT_BYTES,
+            Some(&dest),
+        );
         Ok((song, dest))
     }
+}
+
+fn decode_bodian_lyrics(raw: &str) -> BodianLyric {
+    let factors = kuwo_factors(raw).unwrap_or(11);
+    let start_factor = factors / 10;
+    let duration_factor = factors % 10;
+    let stripped = strip_kuwo_markers(raw);
+    let main_text = strip_kuwo_word_tags(&stripped);
+    let word_by_word_text =
+        if contains_kuwo_word_tag(&stripped) && start_factor != 0 && duration_factor != 0 {
+            Some(rewrite_kuwo_word_tags(
+                &stripped,
+                start_factor,
+                duration_factor,
+            ))
+        } else {
+            None
+        };
+    BodianLyric {
+        main_text,
+        word_by_word_text,
+    }
+}
+
+fn kuwo_factors(content: &str) -> Option<u32> {
+    let start = content.find("[kuwo:")?;
+    let rest = &content[start + "[kuwo:".len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|c| matches!(c, '0'..='7'))
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        u32::from_str_radix(&digits, 8).ok()
+    }
+}
+
+fn strip_kuwo_markers(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find("[kuwo:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "[kuwo:".len()..];
+        match after.find(']') {
+            Some(end) => rest = &after[end + 1..],
+            None => {
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_word_tag(inner: &str) -> Option<(i64, i64)> {
+    let (left, right) = inner.split_once(',')?;
+    let valid = |value: &str| {
+        let body = value.strip_prefix('-').unwrap_or(value);
+        !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !valid(left) || !valid(right) {
+        return None;
+    }
+    Some((left.parse().ok()?, right.parse().ok()?))
+}
+
+fn contains_kuwo_word_tag(content: &str) -> bool {
+    let mut rest = content;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            return false;
+        };
+        if parse_word_tag(&after[..close]).is_some() {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn rewrite_kuwo_word_tags_with(
+    content: &str,
+    mut replace: impl FnMut(i64, i64) -> String,
+) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            out.push('<');
+            rest = after;
+            continue;
+        };
+        if let Some((left, right)) = parse_word_tag(&after[..close]) {
+            out.push_str(&replace(left, right));
+            rest = &after[close + 1..];
+        } else {
+            out.push('<');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_kuwo_word_tags(content: &str) -> String {
+    rewrite_kuwo_word_tags_with(content, |_, _| String::new())
+}
+
+fn rewrite_kuwo_word_tags(content: &str, start_factor: u32, duration_factor: u32) -> String {
+    rewrite_kuwo_word_tags_with(content, move |left, right| {
+        let start = (((left + right) as f64) / (2.0 * start_factor as f64))
+            .abs()
+            .trunc() as i64;
+        let duration = (((left - right) as f64) / (2.0 * duration_factor as f64))
+            .abs()
+            .trunc() as i64;
+        format!("<{start},{duration}>")
+    })
 }
 
 fn value_id(value: &Value) -> Option<String> {
@@ -1268,6 +1442,26 @@ mod tests {
         assert!(content.contains("id=k%2B1%2F2"));
         let image = BodianClient::login_qr_url("k+1/2");
         assert!(image.starts_with("data:image/svg+xml;base64,"));
+    }
+
+    #[test]
+    fn decodes_bodian_lyrics() {
+        let raw = "[kuwo:127]\n[ver:v1.0]\n[ti:晴天]\n[00:00.000]<1120,-1120>晴<2400,160>天<3680,1440> <4960,2720>-<6240,4000> <7520,5280>周<8800,6560>杰<10080,7840>伦\n";
+        let lyric = decode_bodian_lyrics(raw);
+        assert_eq!(
+            lyric.main_text,
+            "\n[ver:v1.0]\n[ti:晴天]\n[00:00.000]晴天 - 周杰伦\n"
+        );
+        let wbw = lyric.word_by_word_text.expect("word timing");
+        assert!(wbw.contains("[00:00.000]<0,160>晴<160,160>天"));
+        assert!(!wbw.contains("[kuwo:"));
+    }
+
+    #[test]
+    fn bodian_lyrics_without_word_timing() {
+        let lyric = decode_bodian_lyrics("[00:01.000]hello\n[00:02.000]world\n");
+        assert_eq!(lyric.main_text, "[00:01.000]hello\n[00:02.000]world\n");
+        assert!(lyric.word_by_word_text.is_none());
     }
 
     #[test]

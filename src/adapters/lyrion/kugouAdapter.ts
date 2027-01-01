@@ -12,6 +12,7 @@ import type {
   KugouAudioSource,
   KugouCollection,
   KugouLoginState,
+  KugouLyric,
   KugouPage,
   KugouSong,
   KugouUser,
@@ -29,6 +30,12 @@ export interface KugouAdapter {
   songDetail(id: string): Promise<KugouSong>;
   search(query: string, limit?: number, offset?: number): Promise<KugouPage<KugouSong>>;
   audioSource(hash: string, albumAudioId?: string, quality?: string): Promise<KugouAudioSource>;
+  lyric(
+    hash: string,
+    albumAudioId?: string,
+    durationMs?: number,
+    keyword?: string,
+  ): Promise<KugouLyric>;
 }
 
 function requireNonEmpty(value: string, name: string): void {
@@ -77,6 +84,11 @@ export function createKugouAdapter(bridge: IpcBridge = ipc): KugouAdapter {
       call(() => {
         requireNonEmpty(hash, "hash");
         return bridge.kugouAudioSource(hash, albumAudioId, quality);
+      }),
+    lyric: (hash, albumAudioId, durationMs, keyword) =>
+      call(() => {
+        requireNonEmpty(hash, "hash");
+        return bridge.kugouLyric(hash, albumAudioId, durationMs, keyword);
       }),
   };
 }

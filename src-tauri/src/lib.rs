@@ -1210,6 +1210,67 @@ async fn qq_audio_source(
 }
 
 #[tauri::command]
+async fn bodian_lyric(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::BodianLyric> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = bodian_slot(&state);
+    let device_id = bodian_device_id(&bodian_data_dir(&state));
+    run_blocking(move || run_bodian(slot, device_id, move |client| client.lyric(&id))).await
+}
+
+#[tauri::command]
+async fn kugou_lyric(
+    state: State<'_, AppState>,
+    hash: String,
+    album_audio_id: Option<String>,
+    duration_ms: Option<i64>,
+    keyword: Option<String>,
+) -> ApiResult<lyrion_providers::KugouLyric> {
+    if hash.trim().is_empty() {
+        return Err(ApiError::validation("hash must not be empty"));
+    }
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    let album_audio_id = album_audio_id.unwrap_or_default();
+    let duration_ms = duration_ms.unwrap_or(0).max(0);
+    let keyword = keyword.unwrap_or_default();
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.lyric(&hash, &album_audio_id, duration_ms, &keyword)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn netease_lyric(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::NeteaseLyric> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = netease_slot(&state);
+    run_blocking(move || run_netease(slot, move |client| client.lyric(&id))).await
+}
+
+#[tauri::command]
+async fn qq_lyric(
+    state: State<'_, AppState>,
+    songmid: String,
+) -> ApiResult<lyrion_providers::QqLyric> {
+    if songmid.trim().is_empty() {
+        return Err(ApiError::validation("songmid must not be empty"));
+    }
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, move |client| client.lyric(&songmid))).await
+}
+
+#[tauri::command]
 async fn diagnostics_get(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1521,6 +1582,9 @@ async fn player_list_output_devices() -> ApiResult<Vec<OutputDevice>> {
 
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("lyrion-cover", |_ctx, request| {
+            cover_protocol_response(&request)
+        })
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_dialog::init())
         // F1-C.1: external links are opened by the official opener plugin, which
@@ -1599,6 +1663,10 @@ pub fn run() {
             qq_song_detail,
             qq_search,
             qq_audio_source,
+            bodian_lyric,
+            kugou_lyric,
+            netease_lyric,
+            qq_lyric,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -1622,6 +1690,40 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Lyrion");
+}
+
+fn cover_protocol_response(
+    request: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let error_response = |status: u16, message: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(message.as_bytes().to_vec())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+    };
+    let url = match lyrion_providers::cover::cover_proxy_target(request.uri().query()) {
+        Ok(url) => url,
+        Err(error) => {
+            let status = if error.code == ApiErrorCode::Validation {
+                400
+            } else {
+                502
+            };
+            return error_response(status, &error.message);
+        }
+    };
+    match lyrion_providers::cover::fetch_cover(&url) {
+        Ok(image) => tauri::http::Response::builder()
+            .status(200)
+            .header("Content-Type", image.content_type)
+            .header("Cache-Control", "public, max-age=3600")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(image.bytes)
+            .unwrap_or_else(|_| error_response(500, "cover response build failed")),
+        Err(error) => error_response(502, &error.message),
+    }
 }
 
 impl Drop for AppState {
@@ -1832,7 +1934,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 86, "expected 86 Tauri commands");
+        assert_eq!(bodies.len(), 90, "expected 90 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",

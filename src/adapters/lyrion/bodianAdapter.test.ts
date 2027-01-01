@@ -10,8 +10,8 @@ describe("bodian adapter", () => {
     const key = await adapter.loginQrKey();
     expect(typeof key).toBe("string");
     const url = await adapter.loginQrUrl(key);
-    expect(url).toContain("bodian-oia.kuwo.cn");
-    expect(url).toContain(encodeURIComponent(key));
+    expect(url).toContain("data:image/svg+xml;base64,");
+    expect(url.length).toBeGreaterThan(10);
     expect(mock.calls).toContain("bodian_login_qr_key");
     expect(mock.calls).toContain("bodian_login_qr_url");
   });
@@ -64,6 +64,16 @@ describe("bodian adapter", () => {
     const adapter = createBodianAdapter(mock);
     await adapter.playlistTracks("123", 5, 50, 0);
     expect(received).toEqual({ id: "123", source: 5 });
+  });
+
+  it("fetches lyrics and validates the id", async () => {
+    const mock = makeMockIpc();
+    const adapter = createBodianAdapter(mock);
+    await expect(adapter.lyric("228908")).resolves.toMatchObject({
+      mainText: expect.stringContaining("228908"),
+    });
+    expect(mock.calls).toContain("bodian_lyric");
+    await expect(adapter.lyric("  ")).rejects.toMatchObject({ code: "VALIDATION" });
   });
 
   it("normalizes rejected IPC errors", async () => {

@@ -9,10 +9,11 @@
  * through the same Folium 2.0 source contract as the Electron sources.
  *
  * Scope: focused capability subset (auth@1, library@1, catalog@1, songs@1,
- * playback.audio@1, search@1). Mutations, recommendations, explore, lyrics
- * and covers remain out of scope for this milestone.
+ * playback.audio@1, search@1, lyrics@1). Mutations, recommendations and
+ * explore remain out of scope for this milestone.
  */
 import { createBodianAdapter, type BodianAdapter } from '../../../../../src/adapters/lyrion/bodianAdapter';
+import { onlineCoverProxyUrl } from '../../../../../src/adapters/lyrion/coverProxy';
 import { ipc } from '../../../../../src/lib/ipc';
 import type { BodianCollection, BodianSong } from '../../../../../src/lib/types';
 import type {
@@ -34,7 +35,7 @@ const manifest = {
         {
             id: SOURCE_ID,
             name: '波点音乐',
-            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'playback.audio@1'],
+            requires: ['search@1', 'songs@1', 'auth@1', 'library@1', 'catalog@1', 'lyrics@1', 'playback.audio@1'],
         },
     ],
 };
@@ -44,40 +45,47 @@ const locales = {
     en: { login: { title: 'Bodian Music', note: 'Scan the QR code with the Bodian app to sign in' } },
 };
 
-const toSourceSong = (song: BodianSong): FoliumSourceSong => ({
-    id: song.id,
-    title: song.title,
-    artists: song.artists.map(artist => ({
-        id: artist.id,
-        name: artist.name,
-        ...(artist.ref === false ? { ref: false } : {}),
-    })),
-    ...(song.album
-        ? {
-              album: {
-                  id: song.album.id,
-                  name: song.album.name,
-                  ...(song.album.coverUrl ? { coverUrl: song.album.coverUrl } : {}),
-                  ...(song.album.ref === false ? { ref: false } : {}),
-              },
-          }
-        : {}),
-    ...(song.durationMs ? { durationMs: song.durationMs } : {}),
-    ...(song.coverUrl ? { coverUrl: song.coverUrl } : {}),
-    ...(song.data ? { data: song.data as never } : {}),
-});
+const toSourceSong = (song: BodianSong): FoliumSourceSong => {
+    const albumCover = onlineCoverProxyUrl(song.album?.coverUrl);
+    const coverUrl = onlineCoverProxyUrl(song.coverUrl);
+    return {
+        id: song.id,
+        title: song.title,
+        artists: song.artists.map(artist => ({
+            id: artist.id,
+            name: artist.name,
+            ...(artist.ref === false ? { ref: false } : {}),
+        })),
+        ...(song.album
+            ? {
+                  album: {
+                      id: song.album.id,
+                      name: song.album.name,
+                      ...(albumCover ? { coverUrl: albumCover } : {}),
+                      ...(song.album.ref === false ? { ref: false } : {}),
+                  },
+              }
+            : {}),
+        ...(song.durationMs ? { durationMs: song.durationMs } : {}),
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(song.data ? { data: song.data as never } : {}),
+    };
+};
 
-const toSourceCollection = (collection: BodianCollection) => ({
-    id: collection.id,
-    type: collection.type,
-    name: collection.name,
-    ...(collection.coverUrl ? { coverUrl: collection.coverUrl } : {}),
-    ...(collection.description ? { description: collection.description } : {}),
-    ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
-    ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
-    ...(collection.isLiked !== undefined ? { isLiked: collection.isLiked } : {}),
-    ...(collection.data ? { data: collection.data as never } : {}),
-});
+const toSourceCollection = (collection: BodianCollection) => {
+    const coverUrl = onlineCoverProxyUrl(collection.coverUrl);
+    return {
+        id: collection.id,
+        type: collection.type,
+        name: collection.name,
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(collection.description ? { description: collection.description } : {}),
+        ...(collection.trackCount !== undefined ? { trackCount: collection.trackCount } : {}),
+        ...(collection.isOwned !== undefined ? { isOwned: collection.isOwned } : {}),
+        ...(collection.isLiked !== undefined ? { isLiked: collection.isLiked } : {}),
+        ...(collection.data ? { data: collection.data as never } : {}),
+    };
+};
 
 const toSourcePage = <T, U>(page: { items: T[]; total?: number; hasMore: boolean; nextOffset: number }, map: (item: T) => U): FoliumSourcePage<U> => ({
     items: page.items.map(map),
@@ -101,9 +109,9 @@ export const createBodianSource = (adapter: BodianAdapter): FoliumSourceDef => (
             getLoginTexts: () => ({ title: '波点音乐', note: '使用手机 App 扫码登录波点音乐' }),
             getLoginStatus: async (): Promise<FoliumSourceUser | null> => {
                 const user = await adapter.loginStatus();
-                return user
-                    ? { id: user.id, nickname: user.nickname, ...(user.avatarUrl ? { avatarUrl: user.avatarUrl } : {}) }
-                    : null;
+                if (!user) return null;
+                const avatarUrl = onlineCoverProxyUrl(user.avatarUrl);
+                return { id: user.id, nickname: user.nickname, ...(avatarUrl ? { avatarUrl } : {}) };
             },
             logout: () => adapter.logout(),
             startLogin: () => adapter.loginQrKey(),
@@ -123,6 +131,23 @@ export const createBodianSource = (adapter: BodianAdapter): FoliumSourceDef => (
             async getSong(id: string) {
                 const song = await adapter.songDetail(id);
                 return toSourceSong(song);
+            },
+        },
+        'lyrics@1': {
+            access: 'anonymous',
+            async getLyrics(song) {
+                try {
+                    const lyric = await adapter.lyric(song.id);
+                    if (!lyric.mainText && !lyric.wordByWordText) return null;
+                    return {
+                        ...(lyric.mainText ? { main: { format: 'lrc' as const, text: lyric.mainText } } : {}),
+                        ...(lyric.wordByWordText
+                            ? { wordByWord: { format: 'awlrc' as const, text: lyric.wordByWordText } }
+                            : {}),
+                    };
+                } catch {
+                    return null;
+                }
             },
         },
         'search@1': {

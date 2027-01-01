@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+mod qrc;
+
 const MUSICU_URL: &str = "https://u.y.qq.com/cgi-bin/musicu.fcg";
 const PTLOGIN_HOST: &str = "https://xui.ptlogin2.qq.com";
 const LOGIN_JUMP: &str = "https://graph.qq.com/oauth2.0/login_jump";
@@ -487,6 +489,18 @@ pub struct QqAudioSource {
     pub preview: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QqLyric {
+    /// `qrc` (word-timed) or `lrc` (line-timed).
+    pub format: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub romanization_text: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct QrSession {
     key: String,
@@ -583,36 +597,10 @@ impl QqClient {
                 format!("qq {phase} response is not JSON: {e}"),
             )
         })?;
-        let global_code = value_to_i64(body.get("code")).unwrap_or(0);
-        let item = body
-            .get("req_0")
-            .filter(|value| value.is_object())
-            .ok_or_else(|| {
-                ApiError::new(
-                    ApiErrorCode::ProviderNetwork,
-                    format!("qq {phase} response is missing req_0"),
-                )
-            })?;
-        let item_code = value_to_i64(item.get("code")).unwrap_or(0);
-        if global_code != 0 || item_code != 0 {
-            let code = if item_code != 0 {
-                item_code
-            } else {
-                global_code
-            };
-            let error_code = match code {
-                1000 | 104400 | 104401 => ApiErrorCode::ProviderAuthFailed,
-                _ => ApiErrorCode::ProviderNetwork,
-            };
-            return Err(ApiError::new(
-                error_code,
-                format!("qq {phase} failed (global={global_code}, code={item_code})"),
-            ));
-        }
-        Ok(item.get("data").cloned().unwrap_or(Value::Null))
+        musicu_data_from(&body, phase)
     }
 
-    fn post_musicu(
+    fn post_musicu_root(
         &self,
         body: &Value,
         headers: &[(&str, String)],
@@ -648,7 +636,28 @@ impl QqClient {
                 format!("qq {phase} HTTP {}", status.as_u16()),
             ));
         }
-        self.parse_musicu_reply(&text, phase)
+        if text.len() > MAX_RESPONSE_BYTES {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("qq {phase} response exceeded size limit"),
+            ));
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("qq {phase} response is not JSON: {e}"),
+            )
+        })
+    }
+
+    fn post_musicu(
+        &self,
+        body: &Value,
+        headers: &[(&str, String)],
+        phase: &str,
+    ) -> ApiResult<Value> {
+        let root = self.post_musicu_root(body, headers, phase)?;
+        musicu_data_from(&root, phase)
     }
 
     /// Authenticated musicu RPC under the official web-player identity.
@@ -1394,6 +1403,129 @@ impl QqClient {
         })
     }
 
+    /// Fetch lyrics for a song mid (anonymous lite-client `GetPlayLyricInfo`).
+    pub fn lyric(&self, songmid: &str) -> ApiResult<QqLyric> {
+        let mid = validate_songmid(songmid)?;
+        let song = self.song_detail(mid)?;
+        let song_id = song
+            .data
+            .get("songId")
+            .and_then(|value| value_to_i64(Some(value)))
+            .ok_or_else(|| ApiError::validation("qq song detail is missing numeric songId"))?;
+        if song_id <= 0 {
+            return Err(ApiError::validation("qq song detail has invalid songId"));
+        }
+        use base64::Engine as _;
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let artist_name = song
+            .artists
+            .iter()
+            .map(|artist| artist.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let album_name = song
+            .album
+            .as_ref()
+            .map(|album| album.name.as_str())
+            .unwrap_or("");
+        let interval = (song.duration_ms.unwrap_or(0) / 1000).clamp(0, 10_000_000);
+        let body = json!({
+            "comm": {
+                "ct": 11,
+                "cv": "1003006",
+                "v": "1003006",
+                "os_ver": "15",
+                "phonetype": "24122RKC7C",
+                "rom": "Redmi/miro/miro:15/AE3A.240806.005/OS2.0.102.0.VOMCNXM:user/release-keys",
+                "tmeAppID": "qqmusiclight",
+                "nettype": "NETWORK_WIFI",
+                "udid": "0",
+                "uid": "0",
+            },
+            "request": {
+                "module": "music.musichallSong.PlayLyricInfo",
+                "method": "GetPlayLyricInfo",
+                "param": {
+                    "albumName": b64(album_name),
+                    "crypt": 1,
+                    "ct": 19,
+                    "cv": 2111,
+                    "interval": interval,
+                    "lrc_t": 0,
+                    "qrc": 1,
+                    "qrc_t": 0,
+                    "roma": 1,
+                    "roma_t": 0,
+                    "singerName": b64(&artist_name),
+                    "songID": song_id,
+                    "songName": b64(&song.title),
+                    "trans": 1,
+                    "trans_t": 0,
+                    "type": 0,
+                }
+            }
+        });
+        let root = self.post_musicu_root(&body, &[], "lyrics")?;
+        let global_code = value_to_i64(root.get("code")).unwrap_or(0);
+        let request = root
+            .get("request")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| {
+                ApiError::new(
+                    ApiErrorCode::ProviderNetwork,
+                    "qq lyrics response is missing request",
+                )
+            })?;
+        let request_code = value_to_i64(request.get("code")).unwrap_or(0);
+        if global_code != 0 || request_code != 0 {
+            return Err(ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("qq lyrics failed (global={global_code}, code={request_code})"),
+            ));
+        }
+        let data = request
+            .get("data")
+            .filter(|value| value.is_object())
+            .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, "qq lyric data is missing"))?;
+        let encrypted_lyric = value_to_string(data.get("lyric"));
+        if encrypted_lyric.is_empty() {
+            return Err(ApiError::new(ApiErrorCode::NotFound, "qq lyric is empty"));
+        }
+        let text = qrc_decrypt(&encrypted_lyric)?;
+        let format = if has_qrc_timing(&text) {
+            "qrc"
+        } else if looks_like_lrc(&text) {
+            "lrc"
+        } else {
+            return Err(ApiError::new(
+                ApiErrorCode::NotFound,
+                "qq lyric has an unknown format",
+            ));
+        };
+        let translation = value_to_string(data.get("trans"));
+        let translation_text = if translation.is_empty() {
+            None
+        } else {
+            qrc_decrypt(&translation)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        };
+        let romanization = value_to_string(data.get("roma"));
+        let romanization_text = if romanization.is_empty() {
+            None
+        } else {
+            qrc_decrypt(&romanization)
+                .ok()
+                .filter(|text| !text.trim().is_empty())
+        };
+        Ok(QqLyric {
+            format: format.to_string(),
+            text,
+            translation_text,
+            romanization_text,
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Playback URL + download
     // -----------------------------------------------------------------------
@@ -1618,8 +1750,122 @@ impl QqClient {
         if needs_download {
             self.download_audio(&audio.url, &dest)?;
         }
+        let _ = crate::cache::prune_cache_dir(
+            cache_dir,
+            crate::cache::DEFAULT_CACHE_LIMIT_BYTES,
+            Some(&dest),
+        );
         Ok((song, dest))
     }
+}
+
+fn musicu_data_from(body: &Value, phase: &str) -> ApiResult<Value> {
+    let global_code = value_to_i64(body.get("code")).unwrap_or(0);
+    let item = body
+        .get("req_0")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            ApiError::new(
+                ApiErrorCode::ProviderNetwork,
+                format!("qq {phase} response is missing req_0"),
+            )
+        })?;
+    let item_code = value_to_i64(item.get("code")).unwrap_or(0);
+    if global_code != 0 || item_code != 0 {
+        let code = if item_code != 0 {
+            item_code
+        } else {
+            global_code
+        };
+        let error_code = match code {
+            1000 | 104400 | 104401 => ApiErrorCode::ProviderAuthFailed,
+            _ => ApiErrorCode::ProviderNetwork,
+        };
+        return Err(ApiError::new(
+            error_code,
+            format!("qq {phase} failed (global={global_code}, code={item_code})"),
+        ));
+    }
+    Ok(item.get("data").cloned().unwrap_or(Value::Null))
+}
+
+/// Decrypt a QQ Music encrypted lyric hex string into plain QRC/LRC text.
+fn qrc_decrypt(encrypted_hex: &str) -> ApiResult<String> {
+    qrc::qrc_decrypt(encrypted_hex)
+}
+
+fn has_qrc_timing(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'[' {
+            continue;
+        }
+        let mut cursor = index + 1;
+        let first = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == first || cursor >= bytes.len() || bytes[cursor] != b',' {
+            continue;
+        }
+        cursor += 1;
+        let second = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > second && cursor < bytes.len() && bytes[cursor] == b']' {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_lrc(text: &str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let bytes = trimmed.as_bytes();
+        if bytes.first() != Some(&b'[') {
+            continue;
+        }
+        let mut cursor = 1;
+        let minute_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == minute_start
+            || cursor - minute_start > 3
+            || cursor >= bytes.len()
+            || bytes[cursor] != b':'
+        {
+            continue;
+        }
+        cursor += 1;
+        let second_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor == second_start || cursor - second_start > 2 || cursor >= bytes.len() {
+            continue;
+        }
+        if bytes[cursor] == b']' {
+            return true;
+        }
+        if bytes[cursor] == b'.' || bytes[cursor] == b':' {
+            cursor += 1;
+            let frac_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > frac_start
+                && cursor - frac_start <= 3
+                && cursor < bytes.len()
+                && bytes[cursor] == b']'
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 enum PtloginPoll {
@@ -1879,6 +2125,27 @@ fn normalize_collection(value: &Value, is_owned: bool) -> Option<QqCollection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qrc_decrypt_matches_reference_vector() {
+        let hex = "AD2567E86B6BF74CE5A37568D01D53B770D9BE6A71F1A71279613196DE723B9E9FB1682F463962FEE49FD3EF8AAEBAEE";
+        let text = qrc_decrypt(hex).unwrap();
+        assert_eq!(text, "[ti:测试]\n[1000,500]你好世界\n");
+    }
+
+    #[test]
+    fn detects_qq_lyric_formats() {
+        assert!(has_qrc_timing("[1000,500]hi(0,500)"));
+        assert!(!has_qrc_timing("[00:01.000]hello"));
+        assert!(looks_like_lrc("[00:01.000]hello\n[00:02.50]world"));
+        assert!(!looks_like_lrc("plain text"));
+    }
+
+    #[test]
+    fn invalid_hex_is_rejected() {
+        assert!(qrc_decrypt("zz").is_err());
+        assert!(qrc_decrypt("abc").is_err());
+    }
 
     #[test]
     fn hash33_matches_reference_values() {

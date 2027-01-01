@@ -37,6 +37,7 @@ pub struct AppState {
     _log_guard: WorkerGuard,
     player: Option<PlayerService>,
     bodian: Arc<Mutex<Option<lyrion_providers::BodianClient>>>,
+    kugou: Arc<Mutex<Option<lyrion_providers::KugouClient>>>,
 }
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -89,12 +90,25 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
     };
     let bodian_slot: Arc<Mutex<Option<lyrion_providers::BodianClient>>> =
         Arc::new(Mutex::new(None));
-    let online_resolver: Arc<dyn crate::player::OnlineResolver> =
+    let kugou_slot: Arc<Mutex<Option<lyrion_providers::KugouClient>>> = Arc::new(Mutex::new(None));
+    let online_audio_dir = data_dir.join("online_audio");
+    let bodian_resolver: Arc<dyn crate::player::OnlineResolver> =
         Arc::new(crate::player::BodianOnlineResolver::new(
             Arc::clone(&bodian_slot),
             bodian_device_id(&data_dir),
-            data_dir.join("online_audio"),
+            online_audio_dir.clone(),
         ));
+    let kugou_resolver: Arc<dyn crate::player::OnlineResolver> =
+        Arc::new(crate::player::KugouOnlineResolver::new(
+            Arc::clone(&kugou_slot),
+            kugou_guid(&data_dir),
+            online_audio_dir,
+        ));
+    let online_resolver: Arc<dyn crate::player::OnlineResolver> =
+        Arc::new(crate::player::CompositeOnlineResolver::new(vec![
+            bodian_resolver,
+            kugou_resolver,
+        ]));
     let player = PlayerService::start(
         handle.clone(),
         Arc::clone(&db),
@@ -117,6 +131,7 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         _log_guard: _guard,
         player: Some(player),
         bodian: bodian_slot,
+        kugou: kugou_slot,
     })
 }
 
@@ -669,6 +684,203 @@ async fn bodian_audio_source(
     .await
 }
 
+fn kugou_guid(data_dir: &Path) -> String {
+    let file = data_dir.join("kugou_guid.txt");
+    if let Ok(existing) = fs::read_to_string(&file) {
+        let trimmed = existing.trim().to_string();
+        if (8..=64).contains(&trimmed.len())
+            && trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let _ = fs::write(&file, &id);
+    id
+}
+
+fn kugou_slot(state: &AppState) -> Arc<Mutex<Option<lyrion_providers::KugouClient>>> {
+    Arc::clone(&state.kugou)
+}
+
+/// Run `f` against the lazily-created KuGou client inside `run_blocking`.
+fn run_kugou<T, F>(
+    slot: Arc<Mutex<Option<lyrion_providers::KugouClient>>>,
+    guid: String,
+    f: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut lyrion_providers::KugouClient) -> ApiResult<T> + Send + 'static,
+{
+    let mut guard = slot
+        .lock()
+        .map_err(|_| ApiError::internal("kugou state lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(lyrion_providers::KugouClient::new(guid)?);
+    }
+    let client = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("kugou client not initialized"))?;
+    f(client)
+}
+
+#[tauri::command]
+async fn kugou_login_qr_key(state: State<'_, AppState>) -> ApiResult<String> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || run_kugou(slot, guid, |client| client.login_qr_key())).await
+}
+
+#[tauri::command]
+async fn kugou_login_qr_url(key: String) -> ApiResult<String> {
+    run_blocking(move || Ok(lyrion_providers::KugouClient::login_qr_url(&key))).await
+}
+
+#[tauri::command]
+async fn kugou_login_qr_check(
+    state: State<'_, AppState>,
+    key: String,
+) -> ApiResult<lyrion_providers::KugouLoginState> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || run_kugou(slot, guid, move |client| client.login_qr_check(&key))).await
+}
+
+#[tauri::command]
+async fn kugou_login_qr_cancel(state: State<'_, AppState>, key: String) -> ApiResult<()> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.login_qr_cancel(&key);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn kugou_login_status(
+    state: State<'_, AppState>,
+) -> ApiResult<Option<lyrion_providers::KugouUser>> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || run_kugou(slot, guid, |client| Ok(client.login_status()))).await
+}
+
+#[tauri::command]
+async fn kugou_logout(state: State<'_, AppState>) -> ApiResult<()> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || {
+        run_kugou(slot, guid, |client| {
+            client.logout();
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn kugou_user_playlists(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::KugouPage<lyrion_providers::KugouCollection>> {
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.user_playlists(limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn kugou_playlist_tracks(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::KugouPage<lyrion_providers::KugouSong>> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.playlist_tracks(&id, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn kugou_song_detail(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::KugouSong> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    run_blocking(move || run_kugou(slot, guid, move |client| client.song_detail(&id))).await
+}
+
+#[tauri::command]
+async fn kugou_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::KugouPage<lyrion_providers::KugouSong>> {
+    if query.trim().is_empty() {
+        return Err(ApiError::validation("query must not be empty"));
+    }
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.search(&query, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn kugou_audio_source(
+    state: State<'_, AppState>,
+    hash: String,
+    album_audio_id: Option<String>,
+    quality: Option<String>,
+) -> ApiResult<lyrion_providers::KugouAudioSource> {
+    if hash.trim().is_empty() {
+        return Err(ApiError::validation("hash must not be empty"));
+    }
+    let slot = kugou_slot(&state);
+    let guid = kugou_guid(&bodian_data_dir(&state));
+    let album_audio_id = album_audio_id.unwrap_or_default();
+    let quality = quality.unwrap_or_else(|| "high".to_string());
+    run_blocking(move || {
+        run_kugou(slot, guid, move |client| {
+            client.audio_source(&hash, &album_audio_id, &quality)
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 async fn diagnostics_get(
     app: tauri::AppHandle,
@@ -1026,6 +1238,17 @@ pub fn run() {
             bodian_song_detail,
             bodian_search,
             bodian_audio_source,
+            kugou_login_qr_key,
+            kugou_login_qr_url,
+            kugou_login_qr_check,
+            kugou_login_qr_cancel,
+            kugou_login_status,
+            kugou_logout,
+            kugou_user_playlists,
+            kugou_playlist_tracks,
+            kugou_song_detail,
+            kugou_search,
+            kugou_audio_source,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -1259,7 +1482,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 53, "expected 53 Tauri commands");
+        assert_eq!(bodies.len(), 64, "expected 64 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",

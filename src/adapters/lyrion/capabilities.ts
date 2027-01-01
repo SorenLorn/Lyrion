@@ -196,9 +196,21 @@ export const LYrionCapabilities: readonly AdapterCapability[] = [
       "bodian_song_detail",
       "bodian_search",
       "bodian_audio_source",
+      "kugou_login_qr_key",
+      "kugou_login_qr_url",
+      "kugou_login_qr_check",
+      "kugou_login_qr_cancel",
+      "kugou_login_status",
+      "kugou_logout",
+      "kugou_user_playlists",
+      "kugou_playlist_tracks",
+      "kugou_song_detail",
+      "kugou_search",
+      "kugou_audio_source",
     ],
     foliaArea: "Online music / QR login / playlists",
-    notes: "A-direction online provider: Bodian (波点) QR login, account playlists, playlist tracks, search, song detail and audio source lookup are implemented in Rust (`lyrion-providers::bodian`) with session persistence via OS keyring. Folia's `bodian` source is registered in Tauri mode via `registerBodianSource` and calls the Rust IPC commands. Other platforms (KuGou/QQ/NetEase etc.) remain deferred by product scope.",
+    notes:
+      "A-direction online providers: Bodian (波点) and KuGou (酷狗) QR login, account playlists, playlist tracks, search, song detail, audio source lookup and online playback (`online:bodian:<mediaId>`, `online:kugou:<albumAudioId>|<hash>`) are implemented in Rust (`lyrion-providers::bodian`, `lyrion-providers::kugou`) with session persistence via OS keyring. Folia's `bodian` and `kugou` sources are registered in Tauri mode via `registerBodianSource` and `registerKugouSource` and call the Rust IPC commands. Other platforms (QQ/NetEase etc.) remain deferred by product scope.",
   },
 ];
 

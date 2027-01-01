@@ -302,6 +302,50 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       calls.push("bodian_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${musicId}.mp3`, quality: "high" });
     },
+    kugouLoginQrKey: () => {
+      calls.push("kugou_login_qr_key");
+      return Promise.resolve("mock-kugou-qr-key");
+    },
+    kugouLoginQrUrl: (key: string) => {
+      calls.push("kugou_login_qr_url");
+      return Promise.resolve(`https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=${encodeURIComponent(key)}`);
+    },
+    kugouLoginQrCheck: () => {
+      calls.push("kugou_login_qr_check");
+      return Promise.resolve({ state: "waiting" as const });
+    },
+    kugouLoginQrCancel: () => {
+      calls.push("kugou_login_qr_cancel");
+      return Promise.resolve();
+    },
+    kugouLoginStatus: () => {
+      calls.push("kugou_login_status");
+      return Promise.resolve(null);
+    },
+    kugouLogout: () => {
+      calls.push("kugou_logout");
+      return Promise.resolve();
+    },
+    kugouUserPlaylists: () => {
+      calls.push("kugou_user_playlists");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    kugouPlaylistTracks: () => {
+      calls.push("kugou_playlist_tracks");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    kugouSongDetail: (id: string) => {
+      calls.push("kugou_song_detail");
+      return Promise.resolve({ id, hash: "mock-hash", title: "Mock Song", artists: [] });
+    },
+    kugouSearch: () => {
+      calls.push("kugou_search");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    kugouAudioSource: (hash: string) => {
+      calls.push("kugou_audio_source");
+      return Promise.resolve({ url: `https://example.invalid/${hash}.mp3`, quality: "320" });
+    },
     playerGetState: () => {
       calls.push("player_get_state");
       return Promise.resolve(playerView());

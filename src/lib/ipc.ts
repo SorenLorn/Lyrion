@@ -26,6 +26,12 @@ import type {
   DiagnosticsData,
   HistoryEntry,
   Id,
+  KugouAudioSource,
+  KugouCollection,
+  KugouLoginState,
+  KugouPage,
+  KugouSong,
+  KugouUser,
   LibraryRoot,
   LyricsFormat,
   LyricsTimeline,
@@ -144,6 +150,25 @@ export interface IpcBridge {
     freeSign?: string,
     quality?: string,
   ): Promise<BodianAudioSource>;
+  kugouLoginQrKey(): Promise<string>;
+  kugouLoginQrUrl(key: string): Promise<string>;
+  kugouLoginQrCheck(key: string): Promise<KugouLoginState>;
+  kugouLoginQrCancel(key: string): Promise<void>;
+  kugouLoginStatus(): Promise<KugouUser | null>;
+  kugouLogout(): Promise<void>;
+  kugouUserPlaylists(limit?: number, offset?: number): Promise<KugouPage<KugouCollection>>;
+  kugouPlaylistTracks(
+    id: string,
+    limit?: number,
+    offset?: number,
+  ): Promise<KugouPage<KugouSong>>;
+  kugouSongDetail(id: string): Promise<KugouSong>;
+  kugouSearch(query: string, limit?: number, offset?: number): Promise<KugouPage<KugouSong>>;
+  kugouAudioSource(
+    hash: string,
+    albumAudioId?: string,
+    quality?: string,
+  ): Promise<KugouAudioSource>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
   playerLoad(
@@ -262,6 +287,36 @@ function realBridge(): IpcBridge {
       invoke<BodianAudioSource>("bodian_audio_source", {
         musicId,
         freeSign: freeSign ?? null,
+        quality: quality ?? null,
+      }),
+    kugouLoginQrKey: () => invoke<string>("kugou_login_qr_key"),
+    kugouLoginQrUrl: (key) => invoke<string>("kugou_login_qr_url", { key }),
+    kugouLoginQrCheck: (key) => invoke<KugouLoginState>("kugou_login_qr_check", { key }),
+    kugouLoginQrCancel: (key) => invoke<void>("kugou_login_qr_cancel", { key }),
+    kugouLoginStatus: () => invoke<KugouUser | null>("kugou_login_status"),
+    kugouLogout: () => invoke<void>("kugou_logout"),
+    kugouUserPlaylists: (limit, offset) =>
+      invoke<KugouPage<KugouCollection>>("kugou_user_playlists", {
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    kugouPlaylistTracks: (id, limit, offset) =>
+      invoke<KugouPage<KugouSong>>("kugou_playlist_tracks", {
+        id,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    kugouSongDetail: (id) => invoke<KugouSong>("kugou_song_detail", { id }),
+    kugouSearch: (query, limit, offset) =>
+      invoke<KugouPage<KugouSong>>("kugou_search", {
+        query,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    kugouAudioSource: (hash, albumAudioId, quality) =>
+      invoke<KugouAudioSource>("kugou_audio_source", {
+        hash,
+        albumAudioId: albumAudioId ?? null,
         quality: quality ?? null,
       }),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
@@ -445,6 +500,19 @@ export const ipc: IpcBridge = {
   bodianSearch: (query, limit, offset) => currentBridge().bodianSearch(query, limit, offset),
   bodianAudioSource: (musicId, freeSign, quality) =>
     currentBridge().bodianAudioSource(musicId, freeSign, quality),
+  kugouLoginQrKey: () => currentBridge().kugouLoginQrKey(),
+  kugouLoginQrUrl: (key) => currentBridge().kugouLoginQrUrl(key),
+  kugouLoginQrCheck: (key) => currentBridge().kugouLoginQrCheck(key),
+  kugouLoginQrCancel: (key) => currentBridge().kugouLoginQrCancel(key),
+  kugouLoginStatus: () => currentBridge().kugouLoginStatus(),
+  kugouLogout: () => currentBridge().kugouLogout(),
+  kugouUserPlaylists: (limit, offset) => currentBridge().kugouUserPlaylists(limit, offset),
+  kugouPlaylistTracks: (id, limit, offset) =>
+    currentBridge().kugouPlaylistTracks(id, limit, offset),
+  kugouSongDetail: (id) => currentBridge().kugouSongDetail(id),
+  kugouSearch: (query, limit, offset) => currentBridge().kugouSearch(query, limit, offset),
+  kugouAudioSource: (hash, albumAudioId, quality) =>
+    currentBridge().kugouAudioSource(hash, albumAudioId, quality),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),
   playerLoad: (trackId, startMs, autoplay) =>

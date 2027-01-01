@@ -7,6 +7,7 @@
 //! `lyrion_core::ProviderRepository` injected by the Host.
 
 pub mod bodian;
+pub mod kugou;
 pub mod local;
 
 pub use local::{
@@ -16,4 +17,9 @@ pub use local::{
 pub use bodian::{
     derive_device_id, BodianAlbumRef, BodianAudioSource, BodianClient, BodianCollection,
     BodianLoginState, BodianNamedRef, BodianPage, BodianSession, BodianSong, BodianUser,
+};
+
+pub use kugou::{
+    join_media_id, split_media_id, KugouAlbumRef, KugouAudioSource, KugouClient, KugouCollection,
+    KugouLoginState, KugouNamedRef, KugouPage, KugouSession, KugouSong, KugouUser,
 };

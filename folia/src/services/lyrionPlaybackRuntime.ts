@@ -34,13 +34,21 @@ function trackIdOf(song: SongResult | null | undefined): string | null {
   if (!song) return null;
   if (song.sourceRef?.kind === 'local') return String(song.sourceRef.mediaId);
   if (song.sourceRef?.kind === 'online') {
-    // A direction: Bodian online tracks are resolved by Rust through the
-    // `online:<provider>:<mediaId>` track-id convention. Other online
-    // providers are not implemented in Rust yet and stay unplayable.
+    // A direction: online tracks implemented in Rust are resolved through the
+    // `online:<provider>:<mediaId>` track-id convention. Providers not
+    // implemented in Rust yet stay unplayable.
     const providerId = song.sourceRef.providerId;
     const mediaId = String(song.sourceRef.mediaId ?? '');
     if (providerId === 'bodian' && mediaId.length > 0) {
       return `online:bodian:${mediaId}`;
+    }
+    if (providerId === 'kugou' && mediaId.length > 0) {
+      // KuGou media id encodes `albumAudioId|hash`; without the hash Rust
+      // falls back to the song detail lookup.
+      const hash = song.sourceRef.providerData?.hash;
+      return typeof hash === 'string' && hash.length > 0
+        ? `online:kugou:${mediaId}|${hash}`
+        : `online:kugou:${mediaId}`;
     }
     return null;
   }
@@ -375,7 +383,7 @@ export function installLyrionPlaybackRuntime(bridge: FoliaLyrionBridge): () => v
         for (const candidate of candidates) {
           const trackId = trackIdOf(candidate);
           if (!trackId) {
-            throw new Error('Lyrion only plays local library and Bodian online tracks');
+            throw new Error('Lyrion only plays local library and supported online tracks');
           }
           ids.push(trackId);
         }

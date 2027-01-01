@@ -9,5 +9,7 @@ pub mod online;
 pub mod queue;
 pub mod service;
 
-pub use online::{BodianOnlineResolver, OnlineResolver};
+pub use online::{
+    BodianOnlineResolver, CompositeOnlineResolver, KugouOnlineResolver, OnlineResolver,
+};
 pub use service::{PlayerService, PlayerServiceHandle};

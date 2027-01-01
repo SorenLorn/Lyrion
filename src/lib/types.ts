@@ -537,3 +537,63 @@ export interface BodianAudioSource {
   preview?: boolean;
   clipStartMs?: number;
 }
+
+/** KuGou online provider DTOs (mirror `lyrion-providers::kugou`). */
+export interface KugouNamedRef {
+  id: string;
+  name: string;
+}
+
+export interface KugouAlbumRef extends KugouNamedRef {
+  coverUrl?: string;
+}
+
+export interface KugouSong {
+  /** `album_audio_id`: the canonical media id used in track ids. */
+  id: string;
+  /** Song file hash needed for audio URL resolution. */
+  hash: string;
+  title: string;
+  artists: KugouNamedRef[];
+  album?: KugouAlbumRef;
+  durationMs?: number;
+  coverUrl?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface KugouCollection {
+  id: string;
+  /** `playlist` (KuGou only exposes playlists at the account level). */
+  kind: string;
+  name: string;
+  coverUrl?: string;
+  description?: string;
+  trackCount?: number;
+  isOwned?: boolean;
+  isLiked?: boolean;
+  data?: Record<string, unknown>;
+}
+
+export interface KugouPage<T> {
+  items: T[];
+  total?: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+export interface KugouUser {
+  id: string;
+  nickname: string;
+  avatarUrl?: string;
+}
+
+export interface KugouLoginState {
+  state: "waiting" | "scanned" | "confirmed" | "expired";
+  message?: string;
+}
+
+export interface KugouAudioSource {
+  url: string;
+  quality: string;
+  preview?: boolean;
+}

@@ -456,12 +456,18 @@ impl BodianClient {
         Ok(key)
     }
 
-    /// Build the QR content URL for `key` (the frontend renders the QR code).
-    pub fn login_qr_url(key: &str) -> String {
+    /// The QR content URL encoded in the QR image (what the phone scans).
+    fn qr_content_url(key: &str) -> String {
         format!(
             "https://bodian-oia.kuwo.cn/bodian/download.html?pageName=login_pc&pt=3&id={}",
             urlencode(key)
         )
+    }
+
+    /// Build the scannable QR image data URL for `key`.
+    pub fn login_qr_url(key: &str) -> String {
+        let content = Self::qr_content_url(key);
+        crate::qr::qr_svg_data_url(&content).unwrap_or(content)
     }
 
     fn current_qr(&mut self, key: &str) -> Option<QrSession> {
@@ -1257,9 +1263,11 @@ mod tests {
 
     #[test]
     fn qr_url_embeds_encoded_key() {
-        let url = BodianClient::login_qr_url("k+1/2");
-        assert!(url.starts_with("https://bodian-oia.kuwo.cn/bodian/download.html?"));
-        assert!(url.contains("id=k%2B1%2F2"));
+        let content = BodianClient::qr_content_url("k+1/2");
+        assert!(content.starts_with("https://bodian-oia.kuwo.cn/bodian/download.html?"));
+        assert!(content.contains("id=k%2B1%2F2"));
+        let image = BodianClient::login_qr_url("k+1/2");
+        assert!(image.starts_with("data:image/svg+xml;base64,"));
     }
 
     #[test]

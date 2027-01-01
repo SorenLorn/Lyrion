@@ -35,6 +35,12 @@ import type {
   LibraryRoot,
   LyricsFormat,
   LyricsTimeline,
+  NeteaseAudioSource,
+  NeteaseCollection,
+  NeteaseLoginState,
+  NeteasePage,
+  NeteaseSong,
+  NeteaseUser,
   Page,
   PageQuery,
   PlaybackStateSnapshot,
@@ -48,6 +54,12 @@ import type {
   PlaylistSummary,
   PlaylistTrackItem,
   ProviderInfo,
+  QqAudioSource,
+  QqCollection,
+  QqLoginState,
+  QqPage,
+  QqSong,
+  QqUser,
   QueueContext,
   QueueItemId,
   QueueSnapshot,
@@ -169,6 +181,47 @@ export interface IpcBridge {
     albumAudioId?: string,
     quality?: string,
   ): Promise<KugouAudioSource>;
+  neteaseLoginQrKey(): Promise<string>;
+  neteaseLoginQrUrl(key: string): Promise<string>;
+  neteaseLoginQrCheck(key: string): Promise<NeteaseLoginState>;
+  neteaseLoginQrCancel(key: string): Promise<void>;
+  neteaseLoginStatus(): Promise<NeteaseUser | null>;
+  neteaseLogout(): Promise<void>;
+  neteaseUserPlaylists(
+    limit?: number,
+    offset?: number,
+  ): Promise<NeteasePage<NeteaseCollection>>;
+  neteasePlaylistTracks(
+    id: string,
+    limit?: number,
+    offset?: number,
+  ): Promise<NeteasePage<NeteaseSong>>;
+  neteaseSongDetail(id: string): Promise<NeteaseSong>;
+  neteaseSearch(
+    query: string,
+    limit?: number,
+    offset?: number,
+  ): Promise<NeteasePage<NeteaseSong>>;
+  neteaseAudioSource(id: string, quality?: string): Promise<NeteaseAudioSource>;
+  qqLoginQrKey(): Promise<string>;
+  qqLoginQrUrl(key: string): Promise<string>;
+  qqLoginQrCheck(key: string): Promise<QqLoginState>;
+  qqLoginQrCancel(key: string): Promise<void>;
+  qqLoginStatus(): Promise<QqUser | null>;
+  qqLogout(): Promise<void>;
+  qqUserPlaylists(limit?: number, offset?: number): Promise<QqPage<QqCollection>>;
+  qqPlaylistTracks(
+    id: string,
+    limit?: number,
+    offset?: number,
+  ): Promise<QqPage<QqSong>>;
+  qqSongDetail(id: string): Promise<QqSong>;
+  qqSearch(query: string, limit?: number, offset?: number): Promise<QqPage<QqSong>>;
+  qqAudioSource(
+    songmid: string,
+    mediaId?: string,
+    quality?: string,
+  ): Promise<QqAudioSource>;
   playerGetState(): Promise<PlayerStateView>;
   playerGetQueue(): Promise<QueueSnapshot>;
   playerLoad(
@@ -317,6 +370,66 @@ function realBridge(): IpcBridge {
       invoke<KugouAudioSource>("kugou_audio_source", {
         hash,
         albumAudioId: albumAudioId ?? null,
+        quality: quality ?? null,
+      }),
+    neteaseLoginQrKey: () => invoke<string>("netease_login_qr_key"),
+    neteaseLoginQrUrl: (key) => invoke<string>("netease_login_qr_url", { key }),
+    neteaseLoginQrCheck: (key) =>
+      invoke<NeteaseLoginState>("netease_login_qr_check", { key }),
+    neteaseLoginQrCancel: (key) => invoke<void>("netease_login_qr_cancel", { key }),
+    neteaseLoginStatus: () => invoke<NeteaseUser | null>("netease_login_status"),
+    neteaseLogout: () => invoke<void>("netease_logout"),
+    neteaseUserPlaylists: (limit, offset) =>
+      invoke<NeteasePage<NeteaseCollection>>("netease_user_playlists", {
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    neteasePlaylistTracks: (id, limit, offset) =>
+      invoke<NeteasePage<NeteaseSong>>("netease_playlist_tracks", {
+        id,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    neteaseSongDetail: (id) => invoke<NeteaseSong>("netease_song_detail", { id }),
+    neteaseSearch: (query, limit, offset) =>
+      invoke<NeteasePage<NeteaseSong>>("netease_search", {
+        query,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    neteaseAudioSource: (id, quality) =>
+      invoke<NeteaseAudioSource>("netease_audio_source", {
+        id,
+        quality: quality ?? null,
+      }),
+    qqLoginQrKey: () => invoke<string>("qq_login_qr_key"),
+    qqLoginQrUrl: (key) => invoke<string>("qq_login_qr_url", { key }),
+    qqLoginQrCheck: (key) => invoke<QqLoginState>("qq_login_qr_check", { key }),
+    qqLoginQrCancel: (key) => invoke<void>("qq_login_qr_cancel", { key }),
+    qqLoginStatus: () => invoke<QqUser | null>("qq_login_status"),
+    qqLogout: () => invoke<void>("qq_logout"),
+    qqUserPlaylists: (limit, offset) =>
+      invoke<QqPage<QqCollection>>("qq_user_playlists", {
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    qqPlaylistTracks: (id, limit, offset) =>
+      invoke<QqPage<QqSong>>("qq_playlist_tracks", {
+        id,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    qqSongDetail: (id) => invoke<QqSong>("qq_song_detail", { id }),
+    qqSearch: (query, limit, offset) =>
+      invoke<QqPage<QqSong>>("qq_search", {
+        query,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      }),
+    qqAudioSource: (songmid, mediaId, quality) =>
+      invoke<QqAudioSource>("qq_audio_source", {
+        songmid,
+        mediaId: mediaId ?? null,
         quality: quality ?? null,
       }),
     playerGetState: () => invoke<PlayerStateView>("player_get_state"),
@@ -513,6 +626,32 @@ export const ipc: IpcBridge = {
   kugouSearch: (query, limit, offset) => currentBridge().kugouSearch(query, limit, offset),
   kugouAudioSource: (hash, albumAudioId, quality) =>
     currentBridge().kugouAudioSource(hash, albumAudioId, quality),
+  neteaseLoginQrKey: () => currentBridge().neteaseLoginQrKey(),
+  neteaseLoginQrUrl: (key) => currentBridge().neteaseLoginQrUrl(key),
+  neteaseLoginQrCheck: (key) => currentBridge().neteaseLoginQrCheck(key),
+  neteaseLoginQrCancel: (key) => currentBridge().neteaseLoginQrCancel(key),
+  neteaseLoginStatus: () => currentBridge().neteaseLoginStatus(),
+  neteaseLogout: () => currentBridge().neteaseLogout(),
+  neteaseUserPlaylists: (limit, offset) =>
+    currentBridge().neteaseUserPlaylists(limit, offset),
+  neteasePlaylistTracks: (id, limit, offset) =>
+    currentBridge().neteasePlaylistTracks(id, limit, offset),
+  neteaseSongDetail: (id) => currentBridge().neteaseSongDetail(id),
+  neteaseSearch: (query, limit, offset) =>
+    currentBridge().neteaseSearch(query, limit, offset),
+  neteaseAudioSource: (id, quality) => currentBridge().neteaseAudioSource(id, quality),
+  qqLoginQrKey: () => currentBridge().qqLoginQrKey(),
+  qqLoginQrUrl: (key) => currentBridge().qqLoginQrUrl(key),
+  qqLoginQrCheck: (key) => currentBridge().qqLoginQrCheck(key),
+  qqLoginQrCancel: (key) => currentBridge().qqLoginQrCancel(key),
+  qqLoginStatus: () => currentBridge().qqLoginStatus(),
+  qqLogout: () => currentBridge().qqLogout(),
+  qqUserPlaylists: (limit, offset) => currentBridge().qqUserPlaylists(limit, offset),
+  qqPlaylistTracks: (id, limit, offset) => currentBridge().qqPlaylistTracks(id, limit, offset),
+  qqSongDetail: (id) => currentBridge().qqSongDetail(id),
+  qqSearch: (query, limit, offset) => currentBridge().qqSearch(query, limit, offset),
+  qqAudioSource: (songmid, mediaId, quality) =>
+    currentBridge().qqAudioSource(songmid, mediaId, quality),
   playerGetState: () => currentBridge().playerGetState(),
   playerGetQueue: () => currentBridge().playerGetQueue(),
   playerLoad: (trackId, startMs, autoplay) =>

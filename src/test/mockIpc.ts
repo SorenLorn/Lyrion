@@ -346,6 +346,99 @@ export function makeMockIpc(overrides: Partial<MockIpcState> = {}): IpcBridge & 
       calls.push("kugou_audio_source");
       return Promise.resolve({ url: `https://example.invalid/${hash}.mp3`, quality: "320" });
     },
+    neteaseLoginQrKey: () => {
+      calls.push("netease_login_qr_key");
+      return Promise.resolve("mock-netease-qr-key");
+    },
+    neteaseLoginQrUrl: (key: string) => {
+      calls.push("netease_login_qr_url");
+      return Promise.resolve("data:image/svg+xml;base64,bmV0ZWFzZS1xcg==");
+    },
+    neteaseLoginQrCheck: () => {
+      calls.push("netease_login_qr_check");
+      return Promise.resolve({ state: "waiting" as const });
+    },
+    neteaseLoginQrCancel: () => {
+      calls.push("netease_login_qr_cancel");
+      return Promise.resolve();
+    },
+    neteaseLoginStatus: () => {
+      calls.push("netease_login_status");
+      return Promise.resolve(null);
+    },
+    neteaseLogout: () => {
+      calls.push("netease_logout");
+      return Promise.resolve();
+    },
+    neteaseUserPlaylists: () => {
+      calls.push("netease_user_playlists");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    neteasePlaylistTracks: () => {
+      calls.push("netease_playlist_tracks");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    neteaseSongDetail: (id: string) => {
+      calls.push("netease_song_detail");
+      return Promise.resolve({ id, title: "Mock Song", artists: [] });
+    },
+    neteaseSearch: () => {
+      calls.push("netease_search");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    neteaseAudioSource: (id: string) => {
+      calls.push("netease_audio_source");
+      return Promise.resolve({ url: `https://example.invalid/${id}.mp3`, quality: "standard" });
+    },
+    qqLoginQrKey: () => {
+      calls.push("qq_login_qr_key");
+      return Promise.resolve("mock-qq-qr-key");
+    },
+    qqLoginQrUrl: (key: string) => {
+      calls.push("qq_login_qr_url");
+      return Promise.resolve("data:image/png;base64,cXFtdXNpYy1xcg==");
+    },
+    qqLoginQrCheck: () => {
+      calls.push("qq_login_qr_check");
+      return Promise.resolve({ state: "waiting" as const });
+    },
+    qqLoginQrCancel: () => {
+      calls.push("qq_login_qr_cancel");
+      return Promise.resolve();
+    },
+    qqLoginStatus: () => {
+      calls.push("qq_login_status");
+      return Promise.resolve(null);
+    },
+    qqLogout: () => {
+      calls.push("qq_logout");
+      return Promise.resolve();
+    },
+    qqUserPlaylists: () => {
+      calls.push("qq_user_playlists");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    qqPlaylistTracks: () => {
+      calls.push("qq_playlist_tracks");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    qqSongDetail: (id: string) => {
+      calls.push("qq_song_detail");
+      return Promise.resolve({
+        id,
+        mediaMid: "mock-media-mid",
+        title: "Mock Song",
+        artists: [],
+      });
+    },
+    qqSearch: () => {
+      calls.push("qq_search");
+      return Promise.resolve({ items: [], hasMore: false, nextOffset: 0 });
+    },
+    qqAudioSource: (songmid: string) => {
+      calls.push("qq_audio_source");
+      return Promise.resolve({ url: `https://example.invalid/${songmid}.mp3`, quality: "128" });
+    },
     playerGetState: () => {
       calls.push("player_get_state");
       return Promise.resolve(playerView());

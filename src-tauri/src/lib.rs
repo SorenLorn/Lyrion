@@ -38,6 +38,8 @@ pub struct AppState {
     player: Option<PlayerService>,
     bodian: Arc<Mutex<Option<lyrion_providers::BodianClient>>>,
     kugou: Arc<Mutex<Option<lyrion_providers::KugouClient>>>,
+    netease: Arc<Mutex<Option<lyrion_providers::NeteaseClient>>>,
+    qq: Arc<Mutex<Option<lyrion_providers::QqClient>>>,
 }
 
 fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -91,6 +93,9 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
     let bodian_slot: Arc<Mutex<Option<lyrion_providers::BodianClient>>> =
         Arc::new(Mutex::new(None));
     let kugou_slot: Arc<Mutex<Option<lyrion_providers::KugouClient>>> = Arc::new(Mutex::new(None));
+    let netease_slot: Arc<Mutex<Option<lyrion_providers::NeteaseClient>>> =
+        Arc::new(Mutex::new(None));
+    let qq_slot: Arc<Mutex<Option<lyrion_providers::QqClient>>> = Arc::new(Mutex::new(None));
     let online_audio_dir = data_dir.join("online_audio");
     let bodian_resolver: Arc<dyn crate::player::OnlineResolver> =
         Arc::new(crate::player::BodianOnlineResolver::new(
@@ -102,12 +107,22 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         Arc::new(crate::player::KugouOnlineResolver::new(
             Arc::clone(&kugou_slot),
             kugou_guid(&data_dir),
-            online_audio_dir,
+            online_audio_dir.clone(),
         ));
+    let netease_resolver: Arc<dyn crate::player::OnlineResolver> =
+        Arc::new(crate::player::NeteaseOnlineResolver::new(
+            Arc::clone(&netease_slot),
+            online_audio_dir.clone(),
+        ));
+    let qq_resolver: Arc<dyn crate::player::OnlineResolver> = Arc::new(
+        crate::player::QqOnlineResolver::new(Arc::clone(&qq_slot), online_audio_dir),
+    );
     let online_resolver: Arc<dyn crate::player::OnlineResolver> =
         Arc::new(crate::player::CompositeOnlineResolver::new(vec![
             bodian_resolver,
             kugou_resolver,
+            netease_resolver,
+            qq_resolver,
         ]));
     let player = PlayerService::start(
         handle.clone(),
@@ -132,6 +147,8 @@ fn setup_state(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error>>
         player: Some(player),
         bodian: bodian_slot,
         kugou: kugou_slot,
+        netease: netease_slot,
+        qq: qq_slot,
     })
 }
 
@@ -881,6 +898,317 @@ async fn kugou_audio_source(
     .await
 }
 
+fn netease_slot(state: &AppState) -> Arc<Mutex<Option<lyrion_providers::NeteaseClient>>> {
+    Arc::clone(&state.netease)
+}
+
+/// Run `f` against the lazily-created NetEase client inside `run_blocking`.
+fn run_netease<T, F>(
+    slot: Arc<Mutex<Option<lyrion_providers::NeteaseClient>>>,
+    f: F,
+) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut lyrion_providers::NeteaseClient) -> ApiResult<T> + Send + 'static,
+{
+    let mut guard = slot
+        .lock()
+        .map_err(|_| ApiError::internal("netease state lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(lyrion_providers::NeteaseClient::new()?);
+    }
+    let client = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("netease client not initialized"))?;
+    f(client)
+}
+
+#[tauri::command]
+async fn netease_login_qr_key(state: State<'_, AppState>) -> ApiResult<String> {
+    let slot = netease_slot(&state);
+    run_blocking(move || run_netease(slot, |client| client.login_qr_key())).await
+}
+
+#[tauri::command]
+async fn netease_login_qr_url(key: String) -> ApiResult<String> {
+    run_blocking(move || Ok(lyrion_providers::NeteaseClient::login_qr_url(&key))).await
+}
+
+#[tauri::command]
+async fn netease_login_qr_check(
+    state: State<'_, AppState>,
+    key: String,
+) -> ApiResult<lyrion_providers::NeteaseLoginState> {
+    let slot = netease_slot(&state);
+    run_blocking(move || run_netease(slot, move |client| client.login_qr_check(&key))).await
+}
+
+#[tauri::command]
+async fn netease_login_qr_cancel(state: State<'_, AppState>, key: String) -> ApiResult<()> {
+    let slot = netease_slot(&state);
+    run_blocking(move || {
+        run_netease(slot, move |client| {
+            client.login_qr_cancel(&key);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn netease_login_status(
+    state: State<'_, AppState>,
+) -> ApiResult<Option<lyrion_providers::NeteaseUser>> {
+    let slot = netease_slot(&state);
+    run_blocking(move || run_netease(slot, |client| client.login_status())).await
+}
+
+#[tauri::command]
+async fn netease_logout(state: State<'_, AppState>) -> ApiResult<()> {
+    let slot = netease_slot(&state);
+    run_blocking(move || {
+        run_netease(slot, |client| {
+            client.logout();
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn netease_user_playlists(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::NeteasePage<lyrion_providers::NeteaseCollection>> {
+    let slot = netease_slot(&state);
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || run_netease(slot, move |client| client.user_playlists(limit, offset)))
+        .await
+}
+
+#[tauri::command]
+async fn netease_playlist_tracks(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::NeteasePage<lyrion_providers::NeteaseSong>> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = netease_slot(&state);
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_netease(slot, move |client| {
+            client.playlist_tracks(&id, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn netease_song_detail(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::NeteaseSong> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = netease_slot(&state);
+    run_blocking(move || run_netease(slot, move |client| client.song_detail(&id))).await
+}
+
+#[tauri::command]
+async fn netease_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::NeteasePage<lyrion_providers::NeteaseSong>> {
+    if query.trim().is_empty() {
+        return Err(ApiError::validation("query must not be empty"));
+    }
+    let slot = netease_slot(&state);
+    let limit = limit.unwrap_or(30).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || run_netease(slot, move |client| client.search(&query, limit, offset)))
+        .await
+}
+
+#[tauri::command]
+async fn netease_audio_source(
+    state: State<'_, AppState>,
+    id: String,
+    quality: Option<String>,
+) -> ApiResult<lyrion_providers::NeteaseAudioSource> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = netease_slot(&state);
+    let quality = quality.unwrap_or_else(|| "high".to_string());
+    run_blocking(move || run_netease(slot, move |client| client.audio_source(&id, &quality))).await
+}
+
+fn qq_slot(state: &AppState) -> Arc<Mutex<Option<lyrion_providers::QqClient>>> {
+    Arc::clone(&state.qq)
+}
+
+/// Run `f` against the lazily-created QQ Music client inside `run_blocking`.
+fn run_qq<T, F>(slot: Arc<Mutex<Option<lyrion_providers::QqClient>>>, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut lyrion_providers::QqClient) -> ApiResult<T> + Send + 'static,
+{
+    let mut guard = slot
+        .lock()
+        .map_err(|_| ApiError::internal("qq state lock poisoned"))?;
+    if guard.is_none() {
+        *guard = Some(lyrion_providers::QqClient::new()?);
+    }
+    let client = guard
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("qq client not initialized"))?;
+    f(client)
+}
+
+#[tauri::command]
+async fn qq_login_qr_key(state: State<'_, AppState>) -> ApiResult<String> {
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, |client| client.login_qr_key())).await
+}
+
+#[tauri::command]
+async fn qq_login_qr_url(state: State<'_, AppState>, key: String) -> ApiResult<String> {
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, move |client| Ok(client.login_qr_url(&key)))).await
+}
+
+#[tauri::command]
+async fn qq_login_qr_check(
+    state: State<'_, AppState>,
+    key: String,
+) -> ApiResult<lyrion_providers::QqLoginState> {
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, move |client| client.login_qr_check(&key))).await
+}
+
+#[tauri::command]
+async fn qq_login_qr_cancel(state: State<'_, AppState>, key: String) -> ApiResult<()> {
+    let slot = qq_slot(&state);
+    run_blocking(move || {
+        run_qq(slot, move |client| {
+            client.login_qr_cancel(&key);
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn qq_login_status(
+    state: State<'_, AppState>,
+) -> ApiResult<Option<lyrion_providers::QqUser>> {
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, |client| client.login_status())).await
+}
+
+#[tauri::command]
+async fn qq_logout(state: State<'_, AppState>) -> ApiResult<()> {
+    let slot = qq_slot(&state);
+    run_blocking(move || {
+        run_qq(slot, |client| {
+            client.logout();
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn qq_user_playlists(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::QqPage<lyrion_providers::QqCollection>> {
+    let slot = qq_slot(&state);
+    let limit = limit.unwrap_or(50).clamp(1, 100);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || run_qq(slot, move |client| client.user_playlists(limit, offset))).await
+}
+
+#[tauri::command]
+async fn qq_playlist_tracks(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::QqPage<lyrion_providers::QqSong>> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = qq_slot(&state);
+    let limit = limit.unwrap_or(100).clamp(1, 1000);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || {
+        run_qq(slot, move |client| {
+            client.playlist_tracks(&id, limit, offset)
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn qq_song_detail(
+    state: State<'_, AppState>,
+    id: String,
+) -> ApiResult<lyrion_providers::QqSong> {
+    if id.trim().is_empty() {
+        return Err(ApiError::validation("id must not be empty"));
+    }
+    let slot = qq_slot(&state);
+    run_blocking(move || run_qq(slot, move |client| client.song_detail(&id))).await
+}
+
+#[tauri::command]
+async fn qq_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> ApiResult<lyrion_providers::QqPage<lyrion_providers::QqSong>> {
+    if query.trim().is_empty() {
+        return Err(ApiError::validation("query must not be empty"));
+    }
+    let slot = qq_slot(&state);
+    let limit = limit.unwrap_or(10).clamp(1, 20);
+    let offset = offset.unwrap_or(0).max(0);
+    run_blocking(move || run_qq(slot, move |client| client.search(&query, limit, offset))).await
+}
+
+#[tauri::command]
+async fn qq_audio_source(
+    state: State<'_, AppState>,
+    songmid: String,
+    media_id: Option<String>,
+    quality: Option<String>,
+) -> ApiResult<lyrion_providers::QqAudioSource> {
+    if songmid.trim().is_empty() {
+        return Err(ApiError::validation("songmid must not be empty"));
+    }
+    let slot = qq_slot(&state);
+    let media_id = media_id.unwrap_or_default();
+    let quality = quality.unwrap_or_else(|| "high".to_string());
+    run_blocking(move || {
+        run_qq(slot, move |client| {
+            client.audio_source(&songmid, &media_id, &quality)
+        })
+    })
+    .await
+}
+
 #[tauri::command]
 async fn diagnostics_get(
     app: tauri::AppHandle,
@@ -1249,6 +1577,28 @@ pub fn run() {
             kugou_song_detail,
             kugou_search,
             kugou_audio_source,
+            netease_login_qr_key,
+            netease_login_qr_url,
+            netease_login_qr_check,
+            netease_login_qr_cancel,
+            netease_login_status,
+            netease_logout,
+            netease_user_playlists,
+            netease_playlist_tracks,
+            netease_song_detail,
+            netease_search,
+            netease_audio_source,
+            qq_login_qr_key,
+            qq_login_qr_url,
+            qq_login_qr_check,
+            qq_login_qr_cancel,
+            qq_login_status,
+            qq_logout,
+            qq_user_playlists,
+            qq_playlist_tracks,
+            qq_song_detail,
+            qq_search,
+            qq_audio_source,
             providers_list,
             diagnostics_get,
             player_get_state,
@@ -1482,7 +1832,7 @@ mod tests {
     #[test]
     fn tauri_commands_are_async_and_blocking_work_runs_inside_run_blocking() {
         let bodies = command_bodies(include_str!("lib.rs"));
-        assert_eq!(bodies.len(), 64, "expected 64 Tauri commands");
+        assert_eq!(bodies.len(), 86, "expected 86 Tauri commands");
         let blocking_calls = [
             "db.load_settings(",
             "db.add_root(",

@@ -597,3 +597,119 @@ export interface KugouAudioSource {
   quality: string;
   preview?: boolean;
 }
+
+/** NetEase Cloud Music (网易云音乐) online provider DTOs (mirror `lyrion-providers::netease`). */
+export interface NeteaseNamedRef {
+  id: string;
+  name: string;
+}
+
+export interface NeteaseAlbumRef extends NeteaseNamedRef {
+  coverUrl?: string;
+}
+
+export interface NeteaseSong {
+  /** Numeric NetEase song id as a string. */
+  id: string;
+  title: string;
+  artists: NeteaseNamedRef[];
+  album?: NeteaseAlbumRef;
+  durationMs?: number;
+  coverUrl?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface NeteaseCollection {
+  id: string;
+  kind: string;
+  name: string;
+  coverUrl?: string;
+  description?: string;
+  trackCount?: number;
+  isOwned?: boolean;
+  isLiked?: boolean;
+  data?: Record<string, unknown>;
+}
+
+export interface NeteasePage<T> {
+  items: T[];
+  total?: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+export interface NeteaseUser {
+  id: string;
+  nickname: string;
+  avatarUrl?: string;
+}
+
+export interface NeteaseLoginState {
+  state: "waiting" | "scanned" | "confirmed" | "expired";
+  message?: string;
+}
+
+export interface NeteaseAudioSource {
+  url: string;
+  quality: string;
+  preview?: boolean;
+  clipStartMs?: number;
+}
+
+/** QQ Music online provider DTOs (mirror `lyrion-providers::qq`). */
+export interface QqNamedRef {
+  id: string;
+  name: string;
+}
+
+export interface QqAlbumRef extends QqNamedRef {
+  coverUrl?: string;
+}
+
+export interface QqSong {
+  /** Song mid: the canonical QQ media id used in track ids. */
+  id: string;
+  /** `file.media_mid` used to build vkey filenames. */
+  mediaMid?: string;
+  title: string;
+  artists: QqNamedRef[];
+  album?: QqAlbumRef;
+  durationMs?: number;
+  coverUrl?: string;
+  data?: Record<string, unknown>;
+}
+
+export interface QqCollection {
+  id: string;
+  kind: string;
+  name: string;
+  coverUrl?: string;
+  description?: string;
+  trackCount?: number;
+  isOwned?: boolean;
+  data?: Record<string, unknown>;
+}
+
+export interface QqPage<T> {
+  items: T[];
+  total?: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+export interface QqUser {
+  id: string;
+  nickname: string;
+  avatarUrl?: string;
+}
+
+export interface QqLoginState {
+  state: "waiting" | "scanned" | "confirmed" | "expired";
+  message?: string;
+}
+
+export interface QqAudioSource {
+  url: string;
+  quality: string;
+  preview?: boolean;
+}

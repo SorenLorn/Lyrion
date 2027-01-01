@@ -50,6 +50,13 @@ function trackIdOf(song: SongResult | null | undefined): string | null {
         ? `online:kugou:${mediaId}|${hash}`
         : `online:kugou:${mediaId}`;
     }
+    if (providerId === 'netease' && mediaId.length > 0) {
+      return `online:netease:${mediaId}`;
+    }
+    if (providerId === 'qq' && mediaId.length > 0) {
+      // QQ media id is the songmid; Rust resolves `media_mid` from song detail.
+      return `online:qq:${mediaId}`;
+    }
     return null;
   }
   const localRef = (song as SongResult & { localRef?: { songId?: string } }).localRef;

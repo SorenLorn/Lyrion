@@ -9,6 +9,9 @@
 pub mod bodian;
 pub mod kugou;
 pub mod local;
+pub mod netease;
+pub mod qq;
+pub mod qr;
 
 pub use local::{
     compute_fingerprint, scan_root, scan_root_with_progress, ExtensionClass, ScanProgress,
@@ -22,4 +25,14 @@ pub use bodian::{
 pub use kugou::{
     join_media_id, split_media_id, KugouAlbumRef, KugouAudioSource, KugouClient, KugouCollection,
     KugouLoginState, KugouNamedRef, KugouPage, KugouSession, KugouSong, KugouUser,
+};
+
+pub use netease::{
+    NeteaseAlbumRef, NeteaseAudioSource, NeteaseClient, NeteaseCollection, NeteaseLoginState,
+    NeteaseNamedRef, NeteasePage, NeteaseSession, NeteaseSong, NeteaseUser,
+};
+
+pub use qq::{
+    QqAlbumRef, QqAudioSource, QqClient, QqCollection, QqLoginState, QqNamedRef, QqPage, QqSession,
+    QqSong, QqUser,
 };

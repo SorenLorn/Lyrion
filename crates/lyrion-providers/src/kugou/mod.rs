@@ -708,9 +708,15 @@ impl KugouClient {
         Ok(key)
     }
 
-    /// Build the QR content URL for `key` (the frontend renders the QR code).
-    pub fn login_qr_url(key: &str) -> String {
+    /// The QR content URL encoded in the QR image (what the phone scans).
+    fn qr_content_url(key: &str) -> String {
         format!("{QR_URL_TEMPLATE}{}", urlencode(key))
+    }
+
+    /// Build the scannable QR image data URL for `key`.
+    pub fn login_qr_url(key: &str) -> String {
+        let content = Self::qr_content_url(key);
+        crate::qr::qr_svg_data_url(&content).unwrap_or(content)
     }
 
     fn current_qr(&mut self, key: &str) -> Option<QrSession> {
@@ -1596,9 +1602,13 @@ mod tests {
 
     #[test]
     fn qr_url_embeds_encoded_key() {
-        let url = KugouClient::login_qr_url("k+1/2");
-        assert!(url.starts_with("https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode="));
-        assert!(url.contains("k%2B1%2F2"));
+        let content = KugouClient::qr_content_url("k+1/2");
+        assert!(
+            content.starts_with("https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=")
+        );
+        assert!(content.contains("k%2B1%2F2"));
+        let image = KugouClient::login_qr_url("k+1/2");
+        assert!(image.starts_with("data:image/svg+xml;base64,"));
     }
 
     #[test]

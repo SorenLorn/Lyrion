@@ -15,6 +15,8 @@ import { FOLIUM_SHARED_LIMITS } from './mods/folium/shared';
 import { registerWebSources } from './services/onlineMusic/web';
 import { registerBodianSource } from './services/onlineMusic/web/bodian';
 import { registerKugouSource } from './services/onlineMusic/web/kugouLyrion';
+import { registerNeteaseSource } from './services/onlineMusic/web/neteaseLyrion';
+import { registerQqSource } from './services/onlineMusic/web/qqLyrion';
 import { isTauriRuntime } from '../../src/adapters/lyrion/runtime';
 import { startExternalWebSources } from './services/onlineMusic/web/externalWebSources';
 import { noteFoliumFirstScreenMounted, startFoliumForMainWindow } from './mods/runtime/mainWindowStart';
@@ -121,6 +123,8 @@ if (!isModsBridgeAvailable()) registerWebSources();
 if (isTauriRuntime()) {
     registerBodianSource();
     registerKugouSource();
+    registerNeteaseSource();
+    registerQqSource();
 }
 // Then the external web sources the deployer configured (services/onlineMusic/web/externalWebSources.ts): they
 // register once their modules arrive, and the first screen waits for them as long as the desktop's waits for its
